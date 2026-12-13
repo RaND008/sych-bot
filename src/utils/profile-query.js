@@ -1,7 +1,38 @@
+const memory = require('../services/long-term-memory');
 const { parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence, dateLabel,
   memoryEntryForgotten, sampleMemory } = require('./participant-memory');
 const { renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, renderExperts } = require('./participant-reports');
 const { profileSourceData } = require('./profile-evidence');
+
+function resumeMaterial(profile, userId) {
+  const clean = text => !memory.sensitive.test(text);
+  const notes = participantNotes(profile).filter(n => !n.superseded && !n.sourceMessageId && clean(n.text))
+    .reverse().slice(0, 8).map(({ kind, text }) => ({ kind, text }));
+  const automatic = profile.longTermMemory?.enabled ? memory.active(profile).reverse()
+    .filter(row => ['project', 'interest', 'event'].includes(row.kind)).map(row => row.text) : [];
+  const legacy = profile.longTermMemory?.enabled === false ? [] : publicEvidence(profile, userId).reverse().map(e => e.text);
+  const quotes = [...new Set([...automatic, ...legacy].filter(clean))].slice(0, 8);
+  return { notes, quotes };
+}
+
+function localResume({ notes, quotes }, escapeHtml) {
+  const sections = [
+    ['Навыки', ['навык']], ['Проекты', ['проект']], ['Интересы', ['интерес']],
+    ['Роль в чате', ['роль']], ['Другие записи', ['мнение', 'событие', 'исправление', 'помощь', 'легенда']],
+  ];
+  const blocks = ['<h3>🦉 Резюме по записям группы</h3>'];
+  const line = text => '<li>' + escapeHtml(text.replace(/\s+/gu, ' ').trim()) + '</li>';
+  for (const [label, kinds] of sections) {
+    const rows = notes.filter(note => kinds.includes(note.kind)).map(note => line(note.text));
+    if (rows.length) blocks.push('<p><b>' + label + '</b></p><ul>' + rows.join('') + '</ul>');
+  }
+  if (quotes.length) {
+    blocks.push('<p><b>Своими словами</b></p><ul>' + quotes.slice(0, notes.length ? 2 : 4)
+      .map(quote => line('«' + quote + '»')).join('') + '</ul>');
+  }
+  blocks.push('<p>Чтобы дополнить резюме, напиши «Сыч, запомни навык: …» или «Сыч, запомни проект: …».</p>');
+  return blocks.join('');
+}
 
 function isExplicitTelegramIdentity(value) {
   const target = String(value || '').trim();
@@ -109,6 +140,7 @@ function insightMaterial({ sources, details }) {
 }
 
 module.exports = {
+  resumeMaterial, localResume,
   isExplicitTelegramIdentity,
   shouldHandleProfileQuery,
   parseNicknameCommand, nicknameContext,

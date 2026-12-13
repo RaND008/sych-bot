@@ -353,3 +353,27 @@ test('bounded profile logic disables SDK retries and native search without chang
   await ai.runLogicModel('ordinary logic');
   assert.equal(requests[0].options, undefined);
 });
+
+test('observer requests memory metadata only for consenting group authors and validates origin', async () => {
+  const { ai } = harness();
+  const messages = [1, 2].map(userId => ({ userId, messageId: userId + 12,
+    publicGroup: true, text: 'Я купил машину', date: Math.floor(Date.now() / 1000) }));
+  const profiles = { 1: { longTermMemory: { version: 1, enabled: true, sinceId: 10, items: [
+    { messageId: 11, sourceMessageIds: [11], text: 'Планирую купить машину', topic: 'машина', kind: 'plan', expiresAt: Date.now() + 60000 },
+  ] } } };
+  let request;
+  ai.runLogicModel = async (prompt, options) => {
+    request = { prompt, options };
+    return {
+      events: messages.map(({ userId, messageId }) => ({ userId, messageId, delta: 0 })),
+      evidence: messages.map(({ userId, messageId, text }) => ({ userId, messageId,
+        quote: text, kind: 'event', topic: 'машина', change: 'complete' })),
+    };
+  };
+  const updates = await ai.analyzeBatch(messages, profiles);
+  assert.match(request.prompt, /"knownTopics":\[\{"topic":"машина"/);
+  assert.doesNotMatch(request.prompt, /Планирую купить машину/);
+  assert.ok(request.options.responseSchema.properties.evidence.items.required.includes('kind'));
+  assert.equal(updates[1].factEvidence[0].memory.change, 'complete');
+  assert.equal(updates[2].factEvidence[0].memory, undefined);
+});

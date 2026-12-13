@@ -262,6 +262,7 @@ console.log(`Admin ID: ${config.adminId}`);
 console.log(`[VOICE] provider=${config.voiceTranscriptionProvider || 'google'}`);
 console.log(`[RESEARCH] review_provider=${config.researchReviewProvider || 'auto'}`);
 
+storage.memoryOptions = config.memoryOptions;
 storage.backupRetention = config.backupRetention;
 storage.startAutomaticBackups(config.backupIntervalMs);
 

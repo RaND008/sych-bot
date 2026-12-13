@@ -10,7 +10,7 @@ const { exec } = require('child_process');
 const { sendRich, escapeHtml, htmlToPlain, normalizeMd, formatVoiceMessage, quoteFallback } = require('../utils/rich');
 const { isForgetMeRequest } = require('../utils/privacy');
 const {
-  shouldHandleProfileQuery, parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence,
+  resumeMaterial, localResume, shouldHandleProfileQuery, parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence,
   renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, renderExperts,
   passportInsightSources, insightMaterial, sampleMemory, parseNicknameCommand, nicknameContext,
 } = require('../utils/profile-query');
@@ -494,7 +494,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     const followupToken = conversationFollowups.begin(msg, threadId, {
         botId: config.botId, inherited: sourceFollowup, sceneParent,
     });
-    const isStaleProfileReply = () => profileDeletionPending(userId)
+    let memoryChanged = () => false;
+    const isStaleProfileReply = () => profileDeletionPending(userId) || memoryChanged()
         || memoryRevision(userId) !== userMemoryRevision || chatMemoryRevision(chatId) !== userChatMemoryRevision || Boolean(followupToken?.cancelled);
 
     // === ЕДИНЫЙ КОНТРОЛЛЕР СТАТУСА "ПЕЧАТАЕТ" ===
@@ -732,13 +733,26 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     return await withInsight('kitchen', result, nextReportTurn(chatId, userId, 'kitchen'), current);
   }
 
-  const memoryCommand = sceneEnabled ? parseMemoryCommand?.(text) : null;
+  let memoryCommand = sceneEnabled ? parseMemoryCommand?.(text) : null;
+  // A normal request to explain an answer is not necessarily a memory lookup.
+  if (memoryCommand?.action === 'source' && !memoryCommand.messageId
+    && repliedAuthorId !== userId && !(repliedFollowup?.userId === String(userId) && repliedFollowup.memoryIds?.length)) {
+    memoryCommand = null;
+  }
   if (memoryCommand) {
     const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
     if (!current() || msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) return;
     const say = (html, shouldSend = current) => sendRich(bot, chatId, { html },
       { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend });
     const { action } = memoryCommand;
+    if (['memoryOn', 'memoryOff', 'source', 'outdated', 'correct', 'forgetTopic'].includes(action)) {
+      const reply = msg.reply_to_message;
+      const linked = repliedFollowup?.userId === String(userId) ? repliedFollowup.memoryIds : null;
+      const replyId = reply?.from?.id === userId && (!reply.chat || reply.chat.id === chatId)
+        ? reply.message_id : action === 'source' && linked?.length === 1 ? linked[0] : null;
+      const result = storage.controlMemory(msg.chat, userId, memoryCommand, msg.message_id, replyId);
+      return say('<p>' + result + '</p>');
+    }
     if (action === 'save' || action === 'update') {
       if (!memoryCommand.text || memoryCommand.text.length > MAX_NOTE_LENGTH) {
         return say(`<p>Запись должна содержать от 1 до ${MAX_NOTE_LENGTH} символов.</p>`);
@@ -804,9 +818,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     if (!stillCurrent()) return;
     const passport = storage.getParticipantPassport(chatId, target.userId, target.username);
     const forgotten = passport.profile.forgottenMemoryIds;
+    const memoryAtStart = passport.profile.longTermMemory;
     const notesAtStart = passport.profile.participantNotes;
     const canSend = () => stillCurrent() && passport.profile.forgottenMemoryIds === forgotten
-      && passport.profile.participantNotes === notesAtStart;
+      && passport.profile.longTermMemory === memoryAtStart && passport.profile.participantNotes === notesAtStart;
     const own = String(target.userId) === String(userId);
     const turn = nextReportTurn(chatId, target.userId, own ? action : 'public-' + action);
     if (action === 'opinions') {
@@ -819,13 +834,24 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       return await withInsight(action, renderOpinions(candidates, pairs, msg.chat, escapeHtml), turn, canSend);
     }
     if (action === 'genre') {
-      const notes = sampleMemory(participantNotes(passport.profile).filter(entry => !entry.superseded).reverse(), turn, 8)
-        .map(({ kind, text }) => ({ kind, text }));
-      const quotes = sampleMemory(publicEvidence(passport.profile).reverse(), turn, 8).map(entry => entry.text);
-      if (!notes.length && !quotes.length) return say('<p>Для такого досье пока мало записей и сохранённых реплик.</p>', canSend);
+      const resume = memoryCommand.genre === 'шуточное резюме';
+      const material = resume ? resumeMaterial(passport.profile, userId) : {
+        notes: sampleMemory(participantNotes(passport.profile).filter(entry => !entry.superseded).reverse(), turn, 8)
+          .map(({ kind, text }) => ({ kind, text })),
+        quotes: sampleMemory(publicEvidence(passport.profile, userId).reverse(), turn, 8).map(entry => entry.text),
+      };
+      if (!material.notes.length && !material.quotes.length) return say(resume
+        ? '<p>Для резюме пока мало данных. Добавь «Сыч, запомни навык: SQL» или «Сыч, запомни проект: …» и повтори запрос.</p>'
+        : '<p>Для такого досье пока мало записей и сохранённых реплик.</p>', canSend);
       startTyping();
-      const answer = await ai.generateDossierGenre(memoryCommand.genre, { notes, quotes, nickname: passport.nickname });
+      let answer;
+      try {
+        answer = await ai.generateDossierGenre(memoryCommand.genre, material, canSend);
+      } catch {
+        console.warn('[DOSSIER GENRE] GENERATION_FAILED');
+      }
       if (!canSend()) return;
+      if (!answer && resume) return say(localResume(material, escapeHtml), canSend);
       const heading = escapeHtml(memoryCommand.genre);
       return say(answer ? `<h3>🦉 ${heading}</h3><p>${escapeHtml(answer).replace(/\r?\n/g, '<br/>')}</p>`
         : '<p>Сейчас не получилось написать досье. Попробуй чуть позже.</p>', canSend);
@@ -836,6 +862,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         recent: own && action === 'passport'
           ? passportInsightSources(chatHistory[historyKey] || [], passport.profile, userId, profileScope, turn) : [],
       });
+    if (action === 'history' && passport.profile.longTermMemory) return say(report.html, canSend);
     return await withInsight(action, report, turn, canSend);
   }
 
@@ -1677,6 +1704,12 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         ? 'Ты отвечаешь в личном чате. Игры, случайные розыгрыши и напоминания здесь недоступны. Не обещай выполнить такие действия.'
         : (msg.from.username ? storage.getUserInstruction(msg.from.username) : "");
     const userProfile = directChat ? { userId } : { ...storage.getProfile(chatId, userId), userId };
+    if (userProfile.longTermMemory) {
+      memoryChanged = () => {
+        const latest = storage.getProfile(chatId, userId);
+        return latest.longTermMemory !== userProfile.longTermMemory || latest.forgottenMemoryIds !== userProfile.forgottenMemoryIds;
+      };
+    }
     if (isStaleProfileReply()) { stopTyping(); return; }
 
     let aiResponse = "";
@@ -1709,7 +1742,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         !isDirectlyCalled,
         chatProfile, // <--- Передаём профиль чата
         externalContext,
-        directChat ? { failOnUnavailable: true } : { onFoundSources: () => { hasFoundSources = true; } }
+        directChat ? { failOnUnavailable: true } : {
+          onFoundSources: () => { hasFoundSources = true; },
+          onMemorySelected: ids => { if (followupToken) followupToken.memoryIds = ids; },
+        }
     );
 
     console.log(`[DEBUG] 2. Ответ от AI получен! Длина: ${aiResponse ? aiResponse.length : "PUSTO"}`);
@@ -1755,7 +1791,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         // normalizeMd чинит пустую строку перед таблицей; sendRich сам ретраит без картинок
         // при битом медиа и падает в plain при ошибке парсинга.
         const sent = await sendRich(bot, chatId, { markdown: normalizeMd(formattedResponse) }, {
-            ...replyOpts(msg, threadId), ...(directChat ? { strictDelivery: true, shouldSend: () => !isSilenced() && !isStaleProfileReply() } : {})
+            ...replyOpts(msg, threadId), ...(directChat || userProfile.longTermMemory ? { strictDelivery: true, shouldSend: () => !isSilenced() && !isStaleProfileReply() } : {})
         });
 
         answerDelivered = Number.isSafeInteger(sent?.messageId) && sent.messageId > 0;

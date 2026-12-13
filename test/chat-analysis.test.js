@@ -430,3 +430,22 @@ test('logic routes group chat analysis requests without breaking direct chat, ch
   }, { directChat: true });
   assert.equal(analysisCalls.length, 2, 'direct private chat must not run group chat analysis');
 });
+
+test('resume retries truncated, empty and oversized drafts without logging participant text', async () => {
+  for (const [finish_reason, content, code] of [['length', 'обрыв', 'TOKEN_LIMIT'], ['stop', '', 'EMPTY'], ['stop', 'я'.repeat(2100), 'TOO_LONG']]) {
+    const { ai, logs } = loadAiHarness();
+    const calls = [];
+    ai.openai = { chat: { completions: { create: async request => {
+      calls.push(request);
+      const choice = calls.length === 1 ? { finish_reason, message: { content } }
+        : { finish_reason: 'stop', message: { content: 'Навыки — SQL' } };
+      return { choices: [choice] };
+    } } } };
+    const result = await ai.generateDossierGenre('шуточное резюме', { notes: [], quotes: ['Тестовая цитата'] });
+    assert.equal(result, 'Навыки — SQL');
+    assert.equal(calls.length, 2);
+    assert.match(calls[1].messages[1].content, /до 600/);
+    assert.match(logs.join(' '), new RegExp(code));
+    assert.doesNotMatch(logs.join(' '), /Тестовая цитата/);
+  }
+});

@@ -1,6 +1,7 @@
+const memory = require('../services/long-term-memory');
 const { cookTitle } = require('./feeding');
 const NOTE_TYPES = Object.freeze({
-  интерес: 'Интерес', проект: 'Проект', мнение: 'Мнение', событие: 'Событие', роль: 'Роль в чате',
+  исправление: 'Исправление', интерес: 'Интерес', проект: 'Проект', мнение: 'Мнение', событие: 'Событие', роль: 'Роль в чате',
   легенда: 'Легенда', навык: 'Навык', помощь: 'Полезный ответ',
 });
 const DOSSIER_GENRES = new Map([
@@ -16,6 +17,8 @@ const MAX_NOTE_LENGTH = 400;
 function parseMemoryCommand(text) {
   const command = text.trim().match(/^(?:сыч|sych)[,\s]+([\s\S]+)$/iu)?.[1].trim();
   if (!command) return null;
+  const control = memory.parse(command);
+  if (control) return control;
   const note = command.match(/^запомни\s+(интерес|проект|мнение|событие|роль|навык)(?=\s|:|$)\s*:?\s*([\s\S]*)$/iu);
   if (note) return { action: 'save', kind: note[1].toLowerCase(), text: note[2].trim() };
   const update = command.match(/^обнови\s+запись\s+#?([1-9]\d{0,15})\s*:\s*([\s\S]*)$/iu);
@@ -68,8 +71,16 @@ function memoryEntryForgotten(profile, messageId) {
 }
 
 function removeMemoryEntry(profile, messageId) {
-  const matches = item => Number(item?.messageId) === messageId || item?.sourceMessageId === messageId;
+  const matches = item => Number(item?.messageId) === messageId || Number(item?.sourceMessageId) === messageId;
   let removed = false;
+  const state = profile.longTermMemory;
+  if (state?.version === 1 && Array.isArray(state.items)) {
+    const kept = state.items.filter(item => !memory.hasSource(item, messageId));
+    if (kept.length !== state.items.length) {
+      state.items = kept;
+      removed = true;
+    }
+  }
   const sources = new Set(Array.isArray(profile.forgottenMemorySources) ? profile.forgottenMemorySources : []);
   for (const key of ['participantNotes', 'relationshipHistory', 'factEvidence']) {
     if (!Array.isArray(profile[key]) || !profile[key].some(matches)) continue;
@@ -158,10 +169,14 @@ function formatMemory(snapshot, chat, { page, own, escapeHtml, turn = 0, recent 
   const changes = history && Array.isArray(profile.relationshipHistory) ? profile.relationshipHistory
     .filter(entry => Number.isInteger(entry?.delta) && Number.isFinite(entry.after))
     .map(entry => ({ ...entry, label: 'Отношение Сыча', text: `${entry.delta > 0 ? '+' : ''}${entry.delta} → ${entry.after}/100` })) : [];
+  const automatic = history && own ? memory.active(profile).map(entry => ({
+    ...entry, label: memory.categories[entry.kind][0] + ' · авто ' + Math.round(entry.confidence * 100) + '%',
+  })) : [];
+  if (history && own) lines.push('<p>Автозапоминание ' + (profile.longTermMemory?.enabled ? 'включено' : 'выключено') + '.</p>');
   const entries = [...notes.filter(entry => history || (!entry.superseded && (own || !entry.sourceMessageId))).map(entry => ({
     ...entry, label: NOTE_TYPES[entry.kind] + (entry.superseded ? ' (прежняя запись)' : ''),
   })),
-    ...(history ? [...evidence, ...changes] : [])]
+    ...(history ? [...automatic, ...evidence, ...changes] : [])]
     .sort((a, b) => b.messageId - a.messageId);
   const pages = Math.ceil(entries.length / 10);
   const rows = history ? entries.slice((page - 1) * 10, page * 10) : entries.slice(0, 6);
@@ -193,5 +208,5 @@ function formatMemory(snapshot, chat, { page, own, escapeHtml, turn = 0, recent 
 module.exports = {
   MAX_NOTES, MAX_CHANGES, MAX_NOTE_LENGTH, validNote, participantNotes, appendMemory,
   memoryEntryForgotten, removeMemoryEntry, parseMemoryCommand, formatMemory,
-  matchesTopic, memoryWords, publicEvidence, linkedMemory, dateLabel, sampleMemory,
+  matchesTopic, memoryWords, publicEvidence, linkedMemory, dateLabel, sampleMemory, sourceLabel,
 };

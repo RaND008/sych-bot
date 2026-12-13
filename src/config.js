@@ -109,6 +109,11 @@ module.exports = {
   imageDescMaxChars: 1500,
 
   // === НАДЁЖНОСТЬ ХРАНИЛИЩА ===
+  memoryOptions: {
+    limit: Math.min(300, Math.max(1, Math.floor(positiveNumber(process.env.SYCH_MEMORY_LIMIT, 100)))),
+    days: Object.fromEntries(['interest', 'preference', 'project', 'plan', 'event', 'opinion', 'temporary']
+      .map(kind => [kind, Math.min(3650, positiveNumber(process.env['SYCH_MEMORY_DAYS_' + kind.toUpperCase()], 0))])),
+  },
   backupIntervalMs: positiveNumber(process.env.BACKUP_INTERVAL_HOURS, 24) * 60 * 60 * 1000,
   backupRetention: Math.floor(positiveNumber(process.env.BACKUP_RETENTION, 14)),
 

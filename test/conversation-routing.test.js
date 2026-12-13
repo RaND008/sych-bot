@@ -1648,3 +1648,87 @@ test('feeding accepts text and voice only in ordinary groups and skips the obser
   assert.equal(state.batches, undefined);
   assert.equal(state.sent[0].opts.threadId, 184);
 });
+
+test('group memory settings bypass the observer, ignore forwards and bind sources to the author', async () => {
+  const h = harness();
+  const calls = [];
+  h.storage.controlMemory = (...args) => { calls.push(args); return 'Настройка сохранена'; };
+  await h.message({ text: 'Сыч, запоминай меня' });
+  await h.message({ text: 'Сыч, не запоминай меня', forward_origin: { type: 'user' } });
+  await h.message({ text: 'Сыч, это уже неактуально', reply_to_message: { from: { id: 999 }, message_id: 17 } });
+  await h.flushProfiles();
+  assert.deepEqual(calls.map(args => args[2].action), ['memoryOn', 'outdated']);
+  assert.equal(calls[1][4], 17);
+  assert.equal(h.state.answers.length, 0);
+  assert.equal(h.state.batches, undefined);
+});
+
+test('only the author of the question can resolve an automatic source from a bot reply', async () => {
+  const { state, message, storage } = harness();
+  const ids = [];
+  storage.controlMemory = (...args) => { ids.push(args[4]); return 'Источник'; };
+  state.answerResponder = policy => { policy.onMemorySelected([73]); return 'Вспомнил!'; };
+  await message({ text: 'Сыч, подскажи про видеокарту' });
+  const reply_to_message = { from: { id: 888, is_bot: true }, message_id: state.sent.at(-1).messageId, text: 'Вспомнил!' };
+  await message({ text: 'Сыч, почему ты так решил?', reply_to_message });
+  await message({ text: 'Сыч, почему ты так решил?', reply_to_message, from: { id: 222 } });
+  assert.deepEqual(ids, [73]);
+  assert.equal(state.answers.length, 2);
+});
+
+test('a late answer is dropped after memory is disabled', async () => {
+  const { state, message, storage } = harness();
+  const profile = { longTermMemory: { version: 1, enabled: true, items: [] } };
+  storage.getProfile = () => profile;
+  state.answerResponder = () => {
+    profile.longTermMemory = { ...profile.longTermMemory, enabled: false };
+    return 'Устаревший ответ';
+  };
+  await message({ text: 'Сыч, подскажи про видеокарту' });
+  assert.equal(state.answers.length, 1);
+  assert.equal(state.sent.length, 0);
+});
+
+test('both spellings of resume provide a local summary when generation fails', async () => {
+  const { storage, ai, state, message } = harness();
+  const profile = {
+    participantNotes: [
+      { messageId: 1, kind: 'навык', text: 'Docker Compose' },
+      { messageId: 2, kind: 'проект', text: 'Домашний сервер' },
+      { messageId: 3, kind: 'проект', text: 'Старый проект', superseded: true },
+    ],
+    factEvidence: [{ userId: '999', messageId: '5', quote: 'Приватная реплика', publicGroup: false }],
+  };
+  storage.getParticipantPassport = () => ({ name: 'Тест', profile });
+  for (const spelling of ['мое', 'моё']) {
+    ai.generateDossierGenre = async () => {
+      if (spelling === 'моё') throw Error('offline');
+      return '';
+    };
+    await message({ text: 'Сыч, составь ' + spelling + ' резюме' });
+    const html = state.sent.at(-1).content.html;
+    assert.match(html, /резюме/iu);
+    assert.match(html, /Docker Compose/);
+    assert.match(html, /Домашний сервер/);
+    assert.doesNotMatch(html, /Старый проект|Приватная реплика|Попробуй чуть позже/);
+  }
+});
+
+test('resume uses active opt-in memory, drops stale output and explains missing data', async () => {
+  const { storage, ai, state, message } = harness();
+  const profile = { longTermMemory: { version: 1, enabled: true, items: [
+    { kind: 'project', text: 'Пишу игру', topic: 'игра', messageId: 55, sourceMessageIds: [55], expiresAt: Date.now() + 60000 },
+  ] } };
+  storage.getParticipantPassport = () => ({ name: 'Тест', profile });
+  let input;
+  ai.generateDossierGenre = async (_, material) => { input = material; return 'О себе — пишу игру'; };
+  const text = 'Сыч, составь мое резюме';
+  await message({ text });
+  assert.equal(input.quotes[0], 'Пишу игру');
+  assert.match(state.sent.at(-1).content.html, /О себе/);
+  ai.generateDossierGenre = async () => { profile.longTermMemory = { ...profile.longTermMemory, enabled: false }; return ''; };
+  await message({ text });
+  assert.equal(state.sent.length, 1);
+  await message({ text });
+  assert.match(state.sent.at(-1).content.html, /запомни навык/);
+});

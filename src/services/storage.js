@@ -1,7 +1,8 @@
 const fs = require('fs');
+const memory = require('./long-term-memory');
 const path = require('path');
 const { mergeProfileEvidence, profileSourceData, MAX_RELATIONSHIP_DELTA } = require('../utils/profile-evidence');
-const { MAX_NOTES, MAX_CHANGES, validNote, participantNotes, appendMemory, memoryEntryForgotten, removeMemoryEntry } = require('../utils/participant-memory');
+const { sourceLabel, MAX_NOTES, MAX_CHANGES, validNote, participantNotes, appendMemory, memoryEntryForgotten, removeMemoryEntry } = require('../utils/participant-memory');
 const { findExperts } = require('../utils/participant-reports');
 const { feedingTurn } = require('../utils/feeding');
 const { recordActivity } = require('./group-events');
@@ -310,6 +311,19 @@ class StorageService {
     let tempDir = null;
 
     try {
+      // Prune expired automatic quotes on the existing daily maintenance cycle.
+      for (const profiles of Object.values(this.profiles)) {
+        for (const profile of Object.values(profiles || {})) {
+          const state = profile?.longTermMemory;
+          if (state?.version === 1 && Array.isArray(state.items)) {
+            const kept = memory.active(profile, this.clock().getTime());
+            if (kept.length !== state.items.length) {
+              state.items = kept;
+              this.saveProfiles();
+            }
+          }
+        }
+      }
       if (flush) this.forceSave();
       fs.mkdirSync(this.paths.backups, { recursive: true });
 
@@ -781,10 +795,75 @@ class StorageService {
     return true;
   }
 
+  controlMemory(chat, userId, command, requestId, replyId) {
+    const chatId = chat.id;
+    const profile = this.getProfile(chatId, userId);
+    const state = profile.longTermMemory;
+    const { action, text } = command;
+    if (action === 'memoryOn' || action === 'memoryOff') {
+      if (!validMessageId(requestId) || (state && (state.version !== 1 || state.sinceId > requestId))) {
+        return 'Настройку изменить не удалось.';
+      }
+      const enabled = action === 'memoryOn';
+      if (state?.enabled !== enabled) {
+        profile.longTermMemory = { version: 1, items: state?.items || [], enabled, sinceId: requestId };
+        this.profiles[chatId][userId] = profile;
+        this.saveProfiles();
+        this.saveProfilesDebounced.flush();
+      }
+      return enabled ? 'Автозапоминание включено для твоих новых сообщений в этой группе. Записи видны в группе по команде «Сыч, моя память».'
+        : 'Новые факты в этой группе не запоминаю. Старые автозаписи отключены для ответов и доступны для удаления. Ручные заметки и репутация остаются.';
+    }
+    if (!['source', 'outdated', 'correct', 'forgetTopic'].includes(action)) return 'Неизвестная команда памяти.';
+    const id = command.messageId ?? replyId;
+    if (action === 'outdated') {
+      if (!validMessageId(id)) {
+        return 'Укажи номер из «Сыч, моя память», например «Сыч, это уже неактуально #123», или ответь на своё исходное сообщение.';
+      }
+      // History also shows manual notes, legacy quotes and reputation events.
+      // Use the same scoped removal and backup retry as «забудь запись».
+      const alreadyForgotten = memoryEntryForgotten(profile, id);
+      const removed = this.forgetParticipantEntry(chatId, userId, id);
+      if (removed === 'backup-failed') return 'Запись убрана. Повтори «Сыч, это уже неактуально #' + id + '» для очистки резервных копий.';
+      if (!removed) return 'Не нашёл запись #' + id + ' в твоей памяти этой группы. Проверь номер в «Сыч, моя память».';
+      return alreadyForgotten ? 'Запись #' + id + ' уже удалена.' : 'Убрал запись #' + id + ' из памяти этой группы.';
+    }
+    const items = memory.active(profile, this.clock().getTime());
+    const matches = action === 'forgetTopic' ? items.filter(row => memory.matches(row, command.topic))
+      : items.filter(row => memory.hasSource(row, id));
+    if (matches.length !== 1) {
+      if (matches.length > 1) return 'Нашёл несколько записей. Уточни номер командой «Сыч, забудь запись #номер».';
+      return 'Укажи номер своей автозаписи из «Сыч, моя память» или ответь на исходное сообщение. Например, «Сыч, почему ты так решил #123?»';
+    }
+    const item = matches[0];
+    if (action === 'source') {
+      return 'В памяти есть твоя реплика ' + sourceLabel(chat, item.messageId)
+        + '. Оценка уверенности ' + Math.round(item.confidence * 100) + '%. Это самоотчёт, без внешней проверки.';
+    }
+    if (action === 'correct') {
+      if (!text?.trim() || text.length > 400 || memory.sensitive.test(text)) {
+        return 'Напиши «Сыч, исправь запись #' + item.messageId + ': верный текст» без личных или секретных данных.';
+      }
+      if (!this.rememberParticipantNote(chatId, userId, {
+        kind: 'исправление', messageId: requestId, date: this.clock().getTime(), text: text.trim(),
+      })) return 'Не удалось сохранить исправление.';
+    }
+    const result = this.forgetParticipantEntry(chatId, userId, item.messageId);
+    if (result === 'backup-failed') return 'Запись убрана. Повтори «Сыч, забудь запись #' + item.messageId + '» для очистки резервных копий.';
+    return action === 'correct' ? 'Исправление сохранено как ручная запись #' + requestId + '.'
+      : 'Убрал автозапись #' + item.messageId + ' из памяти этой группы.';
+  }
+
   forgetParticipantEntry(chatId, userId, messageId) {
     const profile = this.profiles[chatId]?.[userId];
-    if (!profile || !validMessageId(messageId)
-      || (!removeMemoryEntry(profile, messageId) && !memoryEntryForgotten(profile, messageId))) return false;
+    if (!profile || !validMessageId(messageId)) return false;
+    const state = profile.longTermMemory;
+    const item = Array.isArray(state?.items) && state.items.find(row => memory.hasSource(row, messageId));
+    const ids = item ? [item.firstId, item.messageId, ...(item.sourceMessageIds || [])].map(Number).filter(validMessageId) : [messageId];
+    if (!removeMemoryEntry(profile, messageId) && !memoryEntryForgotten(profile, messageId)) return false;
+    if (item) profile.forgottenMemoryIds = [...new Set([...profile.forgottenMemoryIds, ...ids])];
+    // Retry scrubbing all forgotten sources, including earlier versions present only in snapshots.
+    const forgotten = profile.forgottenMemoryIds;
     // The explanation may paraphrase any of the selected entries. Keep the nickname itself.
     const clearReason = data => {
       const nickname = data?.chats?.[chatId]?.nicknames?.[userId];
@@ -812,7 +891,11 @@ class StorageService {
           if (!fs.existsSync(file)) continue;
           const profiles = JSON.parse(fs.readFileSync(file, 'utf8'));
           const saved = profiles?.[chatId]?.[userId];
-          if (saved && removeMemoryEntry(saved, messageId)) atomicWriteJsonSync(file, profiles);
+          if (saved) {
+            let changed = false;
+            for (const id of forgotten) if (removeMemoryEntry(saved, id)) changed = true;
+            if (changed) atomicWriteJsonSync(file, profiles);
+          }
         }
       }
     } catch {
@@ -853,7 +936,14 @@ class StorageService {
         // New factual memory consists only of validated quotations with provenance.
         if (Array.isArray(data.factEvidence)) {
           const incoming = data.factEvidence.filter(entry => !memoryEntryForgotten(current, entry?.messageId));
-          const merged = mergeProfileEvidence(current.factEvidence, incoming, userId);
+          if (current.longTermMemory?.enabled) {
+            memory.ingest(current, incoming.filter(entry => String(entry.userId) === userId),
+              this.clock().getTime(), this.memoryOptions);
+            changed = true;
+          }
+          // Preserve legacy evidence for users who have never changed their setting.
+          // An automatic quote must not survive expiry via a second copy.
+          const merged = mergeProfileEvidence(current.factEvidence, current.longTermMemory ? [] : incoming, userId);
           if (merged.length) { current.factEvidence = merged; changed = true; }
         }
         // Absolute model scores and bare attitudes are deliberately ignored.
