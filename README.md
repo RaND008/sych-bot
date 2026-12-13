@@ -1,5 +1,7 @@
 # Sych Bot (Сыч) v1.20.0
 
+Форк поддерживает [@RaND008](https://github.com/RaND008).
+
 Сыч — Telegram-бот с памятью, поиском в интернете и групповыми играми. Это независимый форк [Veta-one/sych-bot](https://github.com/Veta-one/sych-bot) на базе [v1.16.18](https://github.com/Veta-one/sych-bot/commit/99b2a975792d70eab215c81b062099598fa668ad). Версия 1.20.0 относится к этому форку.
 
 ## Что изменилось в форке
