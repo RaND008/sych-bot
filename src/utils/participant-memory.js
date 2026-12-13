@@ -110,10 +110,11 @@ function matchesTopic(text, topic) {
   return query.length > 0 && query.every(word => words.has(word));
 }
 
-function publicEvidence(profile) {
+function publicEvidence(profile, expectedUserId) {
   const seen = new Set();
   return (Array.isArray(profile.factEvidence) ? profile.factEvidence : []).filter(entry => {
     if (entry?.publicGroup !== true || !validId(Number(entry.messageId)) || typeof entry.quote !== 'string'
+        || (expectedUserId != null && entry.userId != null && String(entry.userId) !== String(expectedUserId))
         || !entry.quote.trim() || seen.has(Number(entry.messageId))) return false;
     seen.add(Number(entry.messageId));
     return true;

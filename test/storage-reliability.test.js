@@ -58,6 +58,78 @@ test('profile updates retain legacy data and merge only evidence owned by the ta
   assert.equal(persisted.facts, 'Старая память');
 });
 
+test('pre-passport evidence remains available for nicknames after restart but a non-public source stays excluded', async () => {
+  const { nicknameContext } = require('../src/utils/profile-query');
+  const { profileSourceData } = require('../src/utils/profile-evidence');
+  const dataDir = makeTempDir('sych-old-nickname-');
+  let storage = new StorageService({ dataDir });
+  storage.trackUser(-100, { id: 45, username: 'Runner' });
+  await storage.bulkUpdateProfiles(-100, { 45: { factEvidence: [
+    { userId: '45', messageId: '3', quote: 'Бегаю по лесу.' },
+    { userId: '45', messageId: '5', publicGroup: false, quote: 'Не для группы.' },
+  ] } });
+  storage.forceSave();
+  storage = new StorageService({ dataDir });
+  const member = storage.findProfileByQuery(-100, '@runner');
+  const context = () => nicknameContext(storage.getProfile(-100, member.userId), storage.getChatProfile(-100), member.userId);
+  assert.deepEqual(context().material.quotes, [profileSourceData(member).selfReports[0].quote]);
+  assert.equal(context().sourceMessageId, 3);
+  assert.equal(storage.forgetParticipantEntry(-100, 45, 3), true);
+  assert.equal(context(), null);
+  storage.forceSave();
+});
+
+test('nickname explanation survives restart and forgetting a contributing note also scrubs the backup', () => {
+  const { nicknameContext } = require('../src/utils/profile-query');
+  const dataDir = makeTempDir('sych-nickname-reason-');
+  let storage = new StorageService({ dataDir });
+  storage.rememberParticipantNote(-100, 42, { messageId: 31, sourceMessageId: 20, kind: 'легенда', text: 'Чай на деплое' });
+  storage.rememberParticipantNote(-100, 42, { messageId: 32, kind: 'навык', text: 'Готовлю чай' });
+  const { sourceMessageId, reasonSourceIds } = nicknameContext(storage.getProfile(-100, 42), {}, 42);
+  assert.deepEqual(reasonSourceIds, [32, 31, 20]);
+  const nickname = { name: 'Чаеплой', reason: 'Пока сервер обновлялся, заварился чай.', reasonSourceIds, sourceMessageId, updatedAt: 1 };
+  storage.setNickname(-100, 42, nickname);
+  assert.ok(storage.backupNow());
+  storage = new StorageService({ dataDir });
+  assert.deepEqual(storage.getNickname(-100, 42), nickname);
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 31), true);
+  const kept = { name: 'Чаеплой', sourceMessageId: 32, updatedAt: 1 };
+  assert.deepEqual(storage.getNickname(-100, 42), kept);
+  assert.deepEqual(new StorageService({ dataDir }).getNickname(-100, 42), kept);
+  for (const dir of fs.readdirSync(storage.paths.backups)) {
+    const snapshot = JSON.parse(fs.readFileSync(path.join(storage.paths.backups, dir, 'db.json'), 'utf8'));
+    assert.deepEqual(snapshot.chats['-100'].nicknames['42'], kept);
+  }
+});
+
+test('nickname material survives restart, respects group scope, source limits and forgotten nominations', async () => {
+  const { nicknameContext } = require('../src/utils/profile-query');
+  const dataDir = makeTempDir('sych-nickname-memory-');
+  let storage = new StorageService({ dataDir });
+  storage.updateChatProfile(-100, { topic: 'Студия', style: 'informal', facts: 'Сторонние сведения' });
+  await storage.bulkUpdateProfiles(-100, { 42: { factEvidence: Array.from({ length: 16 }, (_, i) => ({
+    userId: '42', messageId: String(i + 1), publicGroup: true, quote: 'Реплика ' + (i + 1),
+  })) } });
+  for (let id = 21; id <= 29; id++) {
+    storage.rememberParticipantNote(-100, 42, { messageId: id, kind: 'проект', text: 'Проект ' + id });
+  }
+  storage.rememberParticipantNote(-100, 42, { messageId: 30, sourceMessageId: 16, kind: 'легенда', text: 'Реплика 16' });
+  storage.forceSave();
+  storage = new StorageService({ dataDir });
+  const context = (chat, id) => nicknameContext(storage.getProfile(chat, id), storage.getChatProfile(chat), id);
+  const saved = context(-100, 42);
+  assert.equal(saved.sourceMessageId, 30);
+  assert.deepEqual(saved.material.chat, { topic: 'Студия', style: 'informal' });
+  assert.equal(saved.material.notes.length, 8);
+  assert.equal(saved.material.quotes.length, 12);
+  assert.equal(saved.material.quotes[0], 'Реплика 15');
+  assert.equal(context(-101, 42), null);
+  assert.equal(context(-100, 43), null);
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 30), true);
+  assert.doesNotMatch(JSON.stringify(context(-100, 42)), /Реплика 16/);
+  storage.forceSave();
+});
+
 test('participant memory tracks revisions and actual reputation changes, and scrubs deleted entries from backups', async () => {
   const dataDir = makeTempDir('sych-participant-memory-');
   const storage = new StorageService({ dataDir });

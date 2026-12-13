@@ -785,12 +785,29 @@ class StorageService {
     const profile = this.profiles[chatId]?.[userId];
     if (!profile || !validMessageId(messageId)
       || (!removeMemoryEntry(profile, messageId) && !memoryEntryForgotten(profile, messageId))) return false;
+    // The explanation may paraphrase any of the selected entries. Keep the nickname itself.
+    const clearReason = data => {
+      const nickname = data?.chats?.[chatId]?.nicknames?.[userId];
+      if (!Array.isArray(nickname?.reasonSourceIds) || !nickname.reasonSourceIds.includes(messageId)) return false;
+      delete nickname.reason;
+      delete nickname.reasonSourceIds;
+      return true;
+    };
+    if (clearReason(this.data)) {
+      this.save();
+      this.saveDebounced.flush();
+    }
     this.saveProfiles();
     this.saveProfilesDebounced.flush();
     try {
       if (fs.existsSync(this.paths.backups)) {
         for (const entry of fs.readdirSync(this.paths.backups, { withFileTypes: true })) {
           if (!entry.isDirectory() || entry.name.includes('.tmp-')) continue;
+          const dbFile = path.join(this.paths.backups, entry.name, 'db.json');
+          if (fs.existsSync(dbFile)) {
+            const data = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+            if (clearReason(data)) atomicWriteJsonSync(dbFile, data);
+          }
           const file = path.join(this.paths.backups, entry.name, 'profiles.json');
           if (!fs.existsSync(file)) continue;
           const profiles = JSON.parse(fs.readFileSync(file, 'utf8'));

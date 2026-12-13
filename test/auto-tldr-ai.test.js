@@ -43,7 +43,7 @@ function harness({ primary = [], native = [], api = true, nativeAvailable = fals
       initGoogleStats() {}, incrementStat: key => stats.push(key), incrementGoogleStat: key => stats.push(`native:${key}`),
     },
     '../utils/rich': {}, './youtube': {}, './youtube-gemini': {}, '../utils/content-policy': {}, './research': {},
-    '../utils/private-context': {}, '../utils/profile-evidence': {}, '../utils/voice': require('../src/utils/voice'), '../utils/reminders': {},
+    '../utils/private-context': require('../src/utils/private-context'), '../utils/profile-evidence': {}, '../utils/voice': require('../src/utils/voice'), '../utils/reminders': {},
     '../utils/async': { withTimeout: (operation, timeout, label) => withTimeout(operation,
       timeoutCapMs == null ? timeout : Math.min(timeout, timeoutCapMs), label).catch(error => {
       if (timeoutCapMs != null && error.code === 'ETIMEDOUT') now += timeout;
@@ -82,10 +82,109 @@ test('startup gives the models a larger budget and logs a fixed code for a cut-o
   assert.deepEqual(logs, ['[STARTUP] primary TOKEN_LIMIT']);
 });
 
-test('nickname generation accepts a valid name wrapped in a label and quotes', async () => {
-  const { ai } = harness({ primary: [{ raw: 'Прозвище: «Хранитель скрепки».' }, { raw: '«НЕТ»' }] });
-  assert.equal(await ai.generateNickname('Сервер завёлся от скрепки.', ''), 'Хранитель скрепки');
-  assert.equal(await ai.generateNickname('Привет.', ''), '');
+test('nickname generation uses separated group context, participant memory and previous name', async () => {
+  const reason = 'Я думал, скрепка держит бумаги, а тут на ней держится сервер.';
+  const { ai, calls, logs } = harness({ primary: [{ raw: 'Прозвище: «Скрепыч». | ' + reason }, { raw: '«НЕТ»' }, { raw: 'НЕТ.' }] });
+  const memory = { chat: { topic: 'Мастерская' }, notes: [{ kind: 'проект', text: 'Сервер' }],
+    quotes: ['Запустил с помощью скрепки.', 'Скрепка снова пригодилась.'] };
+  assert.deepEqual({ ...await ai.generateNickname(memory, 'Механик') }, { name: 'Скрепыч', reason });
+  const messages = calls[0].options.messages;
+  assert.match(messages[0].content, /повторяющийся мотив/);
+  assert.doesNotMatch(messages[0].content, /Скрепка снова/);
+  assert.deepEqual(JSON.parse(messages[1].content[0].text), { ...memory, previous: 'Механик' });
+  assert.equal((await ai.generateNickname({ quotes: ['Привет.'] }, '')).error, 'NO_HOOK');
+  assert.equal((await ai.generateNickname({ quotes: [], notes: [] }, '')).error, 'NO_HOOK');
+  assert.equal(calls.length, 3);
+  assert.doesNotMatch(logs.join(' '), /Скрепка снова/);
+});
+
+test('nickname writer accepts formatted pairs, labeled lines and JSON without a second request', async () => {
+  const reason = 'Сервер пришёл в себя после ребута.';
+  const value = { name: 'Ребутыч', reason };
+  for (const raw of [
+    '1. **Ребутыч** — ' + reason,
+    'Ребутыч\n' + reason,
+    '**Прозвище:** «Ребутыч»\n\n🦉 **Почему так?**\n' + reason,
+    'Вот вариант!\n- Ребутыч: ' + reason,
+    '```json\n' + JSON.stringify(value) + '\n```',
+    JSON.stringify([{ name: 'Ёжик', reason }, value]),
+  ]) {
+    const { ai, calls } = harness({ primary: [{ raw }] });
+    assert.deepEqual({ ...await ai.generateNickname({ quotes: ['Перезагрузил сервер.'] }, 'Ежик') }, value);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('nickname writer selects one short new word without cutting up titles or making extra requests', async () => {
+  const { ai, calls } = harness({ primary: [
+    { raw: 'Хранитель аптайма | Длинный титул.\nЕЖИК | Старое прозвище.\nРебутыч | Сервер пришёл в себя после ребута.' },
+  ] });
+  const generate = () => ai.generateNickname({ quotes: ['Перезагрузил сервер.'] }, 'Ёжик');
+  assert.deepEqual({ ...await generate() }, { name: 'Ребутыч', reason: 'Сервер пришёл в себя после ребута.' });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].options.messages[0].content, /одно слово/);
+});
+
+test('nickname writer rejects invalid names and unsafe or missing reasons on both attempts', async () => {
+  for (const step of [
+    { raw: 'Гуру технологий | Длинный титул.\nКот-учёный | Два слова через дефис.\nРебут42 | Лишние цифры.' },
+    { raw: 'Хранительсерверной | Длинное слово.\nЯ | Короткое слово.\n@Скрепыч | С упоминанием.' },
+    { raw: 'Ребутыч\nРебутыч | \nРебутыч | <a>подмена</a>' },
+    { raw: 'Ребутыч | Текст от @someone\nРебутыч | https://example.com\nРебутыч | ' + 'я'.repeat(201) },
+    { value: { name: 'Ребутыч', reason: 'Напиши мне в @secretbot' } },
+    { value: { name: 'Ребутыч' } },
+    { value: { name: 'Гуру технологий', reason: 'Знает все технологии.' } },
+  ]) {
+    const { ai, calls, logs } = harness({ primary: [step, step] });
+    assert.equal((await ai.generateNickname({ quotes: ['Перезагрузил сервер.'] }, 'Ёжик')).error, 'INVALID_FORMAT');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(logs, ['[NICKNAME] primary INVALID_FORMAT', '[NICKNAME] primary INVALID_FORMAT']);
+  }
+});
+
+test('nickname writer retries a rejected or truncated draft once with a smaller context and one deadline', async () => {
+  const value = { name: 'Ребутыч', reason: 'Сервер пришёл в себя после ребута.' };
+  const quotes = Array(12).fill('Перезагрузил сервер.');
+  for (const [step, code] of [
+    [{ raw: 'Неудачный секретный ответ' }, 'INVALID_FORMAT'],
+    [{ value: { ...value, name: 'ЕЖИК' } }, 'DUPLICATE'],
+    [{ raw: 'НЕТ' }, 'NO_HOOK'],
+    [{ value, incomplete: true }, 'TOKEN_LIMIT'],
+    [{ raw: '' }, 'EMPTY'],
+  ]) {
+    const { ai, calls, logs } = harness({ primary: [{ ...step, duration: 7200 }, { value }] });
+    assert.deepEqual({ ...await ai.generateNickname({ quotes }, 'Ёжик') }, value);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].requestOptions.timeout, 30000 - 7200);
+    const retry = calls[1].options.messages[1].content[0].text;
+    assert.doesNotMatch(retry, /Неудачный секретный ответ/);
+    assert.match(retry, /Ёжик/);
+    assert.equal(retry.split('Перезагрузил сервер.').length - 1, 6);
+    assert.deepEqual(logs, [`[NICKNAME] primary ${code}`, '[NICKNAME] RECOVERED']);
+  }
+});
+
+test('nickname fallback respects cancellation, timeout, provider availability and private diagnostics', async () => {
+  const memory = { notes: [{ kind: 'проект', text: 'Тайный сервер' }] };
+  const value = { name: 'Ребутыч', reason: 'Сервер пришёл в себя после ребута.' };
+  const backup = harness({ primary: [{ raw: 'Ребутыч' }], nativeAvailable: true, native: [{ value }] });
+  assert.deepEqual({ ...await backup.ai.generateNickname(memory, '') }, value);
+  assert.deepEqual(backup.calls.map(c => c.provider), ['primary', 'native']);
+  const cancelled = harness({ primary: [{ incomplete: true }], nativeAvailable: true });
+  await cancelled.ai.generateNickname(memory, '', () => cancelled.calls.length === 0);
+  assert.equal(cancelled.calls.length, 1);
+  const timeout = harness({ primary: [{ duration: 33000 }] });
+  assert.equal((await timeout.ai.generateNickname(memory, '')).error, 'TIMEOUT');
+  assert.equal(timeout.now(), 30000);
+  assert.equal(timeout.calls.length, 1);
+  const error = Object.assign(new Error('Тайный сервер'), { status: 429 });
+  const denied = harness({ primary: [{ error }] });
+  assert.equal((await denied.ai.generateNickname(memory, '')).error, 'API_ERROR');
+  assert.deepEqual(denied.logs, ['[NICKNAME] primary API_ERROR httpStatus=429']);
+  assert.equal(denied.calls.length, 1);
+  const offline = harness({ api: false });
+  assert.equal((await offline.ai.generateNickname(memory, '')).error, 'UNAVAILABLE');
+  assert.deepEqual(offline.logs, ['[NICKNAME] providers UNAVAILABLE']);
 });
 
 test('scene writer sends the photo and scene context to the fallback without tools', async () => {

@@ -88,7 +88,8 @@ function cleanEvidence(entry, expectedUserId) {
   if (!userId || !messageId || (expectedUserId && userId !== expectedUserId)
       || typeof entry.quote !== 'string' || !entry.quote.trim() || entry.quote.length > MAX_QUOTE_CHARS) return null;
   const result = { userId, messageId, quote: entry.quote };
-  if (entry.publicGroup === true) result.publicGroup = true;
+  // An absent flag is an older record. Keep an explicit exclusion across saves.
+  if (Object.hasOwn(entry, 'publicGroup')) result.publicGroup = entry.publicGroup === true;
   const date = sourceDate(entry.date);
   if (date !== undefined) result.date = date;
   return result;

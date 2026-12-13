@@ -59,9 +59,10 @@ function harness({ manualProfileTimer = true } = {}) {
       return state.startupResponder ? state.startupResponder(input)
         : input.pitch ? 'Первым покупателям покажем демонстрацию.' : 'Скрепка, валенок и чайник образуют подписку на сухие ноги.';
     },
-    generateNickname: async (quote, previous) => {
-      (state.nicknameInputs ||= []).push({ quote, previous });
-      return previous ? 'Смотритель серверной' : 'Хранитель аптайма';
+    generateNickname: async (material, previous) => {
+      (state.nicknameInputs ||= []).push({ material, previous });
+      return previous ? { name: 'Сервант', reason: 'Сервер в шкафу напомнил мне сервант.' }
+        : { name: 'Аптаймыч', reason: 'Я уже спать хочу, а сервер всё бодрствует.' };
     },
     generateScene: async (scene, photo) => {
       (state.scenes ||= []).push({ scene, photo });
@@ -91,7 +92,7 @@ function harness({ manualProfileTimer = true } = {}) {
   const sendRich = async (bot, chatId, content, opts) => {
     const sent = { messageId: ++messageId, chatId, content, opts };
     if (state.sendResponder) {
-      const result = await state.sendResponder(content, chatId);
+      const result = await state.sendResponder(content, chatId, opts);
       if (result !== undefined) { state.sent.push(sent); return result; }
     }
     state.sent.push(sent); return sent;
@@ -311,41 +312,206 @@ test('social discussion uses connected replies in the same topic and challenges 
   assert.deepEqual(JSON.parse(state.answers[1].input.replyText).map(item => item.реплика), [b.text]);
 });
 
-test('an opt-in nickname refreshes on newer own evidence and can be removed', async () => {
+test('nickname for a username reads the same pre-passport profile as «кто такой»', async () => {
   const { state, message, storage } = harness();
-  const own = await message({ text: 'Поднял сервер после ночного обновления.' });
-  const other = await message({ text: 'Я выращиваю орхидеи дома.', from: { id: 45, first_name: 'Другой' } });
-  await message({ text: 'Сыч, придумай мне прозвище', reply_to_message: other });
-  assert.equal(state.nicknameInputs[0].quote, own.text);
+  const profile = {
+    userId: '45', username: '@Runner', facts: 'Старая биография', forgottenMemoryIds: [9],
+    factEvidence: [
+      { userId: '45', messageId: '7', quote: 'Бегаю по лесу с компасом.' },
+      { userId: '45', messageId: '8', quote: 'Рисую карты маршрутов.' },
+      { userId: '45', messageId: '9', quote: 'Удалённая запись' },
+      { userId: '99', messageId: '10', quote: 'Чужая запись' },
+      { userId: '45', messageId: '11', publicGroup: false, quote: 'Непубличная запись' },
+      { messageId: '12', quote: 'Нет автора' },
+    ],
+  };
+  storage.findProfileByQuery = (chat, query) => chat === -100 && query === '@runner' ? profile : null;
+  await message({ text: 'Сыч, кто такой @Runner?' });
+  assert.equal(state.profileDescriptions[0].profile.userId, '45');
+  await message({ text: 'Сыч, дай прозвище @Runner' });
+  assert.deepEqual(state.nicknameInputs[0].material.quotes, ['Рисую карты маршрутов.', 'Бегаю по лесу с компасом.']);
+  assert.doesNotMatch(JSON.stringify(state.nicknameInputs), /биография|запись|Нет автора/);
+  assert.equal(storage.getNickname(-100, 45).sourceMessageId, 8);
+  assert.match(state.sent.at(-1).content.html, /Аптаймыч/);
+});
+
+test('old dossier quotes work for self and reply nicknames and only the owner’s passport insight', async () => {
+  const { state, message, storage, ai } = harness();
+  const profile = { factEvidence: [{ userId: '45', messageId: '17', quote: 'Люблю собирать радиоприёмники.' }] };
+  const from = { id: 45, first_name: 'Другой' };
+  storage.getProfile = (chat, id) => chat === -100 && String(id) === '45' ? profile : {};
+  storage.getParticipantPassport = () => ({ name: 'Другой', relationship: 50, profile });
+  storage.findProfileByQuery = () => ({ username: '@radio', userId: '45' });
+  const insights = [];
+  ai.generateMemoryInsight = async (action, data) => {
+    insights.push(data);
+    return 'Заметка о хобби';
+  };
+  await message({ text: 'Сыч, дай прозвище', reply_to_message: { from, text: 'Пельмени' } });
+  await message({ from, text: 'Сыч, смени моё прозвище' });
+  assert.equal(state.nicknameInputs.length, 2);
+  for (const { material } of state.nicknameInputs) assert.deepEqual(material.quotes, [profile.factEvidence[0].quote]);
+  await message({ from, text: 'Сыч, мой паспорт' });
+  assert.equal(insights[0].sources[0].text, profile.factEvidence[0].quote);
+  assert.match(state.sent.at(-1).content.html, /Заметка о хобби/);
+  assert.doesNotMatch(state.sent.at(-1).content.html, /радиоприёмники/);
+  await message({ text: 'Сыч, паспорт @radio' });
+  assert.equal(insights.length, 1);
+  assert.doesNotMatch(state.sent.at(-1).content.html, /радиоприёмники|Заметка о хобби/);
+});
+
+test('nicknames use persisted notes and public quotations even without recent messages', async () => {
+  const { state, message, storage } = harness();
+  const profile = { facts: 'Скрытый факт', attitude: 'Скрытая оценка', forgottenMemoryIds: [17],
+    participantNotes: [
+      { messageId: 13, kind: 'проект', text: 'Скрытая версия', superseded: true },
+      { messageId: 14, kind: 'проект', text: 'Собираю домашний сервер' },
+      { messageId: 15, sourceMessageId: 9, kind: 'легенда', text: 'Сервер из скрепок' },
+    ],
+    factEvidence: [
+      { userId: '999', publicGroup: true, messageId: '9', quote: 'Сервер из скрепок' },
+      { userId: '999', publicGroup: true, messageId: '12', quote: 'Поднял сервер ночью' },
+      { userId: '999', publicGroup: true, messageId: '16', quote: 'Коллекционирую скрепки' },
+      { userId: '999', publicGroup: true, messageId: '17', quote: 'Скрытая удалённая цитата' },
+      { userId: '999', messageId: '18', quote: 'Скрытая личная цитата' },
+      { userId: '45', publicGroup: true, messageId: '19', quote: 'Скрытая чужая цитата' },
+    ] };
+  storage.getProfile = (chat, id) => chat === -100 && String(id) === '999' ? profile : {};
+  storage.getChatProfile = () => ({ topic: 'IT и юмор', style: 'informal', facts: 'Скрытая сводка' });
+  await message({ text: 'Сыч, придумай мне прозвище' });
+  const { material } = state.nicknameInputs[0];
+  assert.deepEqual(material.chat, { topic: 'IT и юмор', style: 'informal' });
+  assert.deepEqual(material.quotes, ['Коллекционирую скрепки', 'Поднял сервер ночью']);
+  assert.deepEqual(material.notes.map(n => n.kind), ['легенда', 'проект']);
+  assert.doesNotMatch(JSON.stringify(material), /Скрыт|messageId|userId/);
   const saved = storage.getNickname(-100, 999);
-  assert.equal(saved.name, 'Хранитель аптайма');
+  assert.equal(saved.name, 'Аптаймыч');
+  assert.equal(saved.sourceMessageId, 16);
   saved.updatedAt = 1;
+  await message({ text: 'Я выращиваю орхидеи дома.' });
   await message({ text: 'Сыч, моё прозвище' });
   assert.equal(state.nicknameInputs.length, 1);
-  const newer = await message({ text: 'Наконец-то нашёл ключ от серверной.' });
+  profile.participantNotes.push({ messageId: 20, kind: 'навык', text: 'Настройка серверов' });
   await message({ text: 'Сыч, моё прозвище' });
-  assert.equal(state.nicknameInputs[1].quote, newer.text);
-  assert.equal(storage.getNickname(-100, 999).name, 'Смотритель серверной');
+  assert.equal(state.nicknameInputs[1].previous, 'Аптаймыч');
+  assert.equal(state.nicknameInputs[1].material.notes[0].text, 'Настройка серверов');
+  assert.equal(storage.getNickname(-100, 999).name, 'Сервант');
   await message({ text: 'Сыч, убери моё прозвище' });
   assert.equal(storage.getNickname(-100, 999), null);
 });
 
-test('a nickname command on another participant’s message assigns the name to its author', async () => {
+test('nickname target can be selected by username, ID or reply without using the reply body', async () => {
   const { state, message, storage } = harness();
-  await message({ text: 'Сыч, дай прозвище' });
-  assert.match(state.sent.at(-1).content.html, /починил сервер скрепкой/);
-  const repost = await message({ text: 'Чужой текст', from: { id: 45, first_name: 'Другой' },
-    forward_origin: { type: 'hidden_user' } });
-  await message({ text: 'Сыч, дай прозвище', reply_to_message: repost });
-  assert.equal(state.nicknameInputs, undefined);
-  const ownLine = await message({ text: 'Завёл сервер скрепкой.', from: { id: 45, first_name: 'Другой' } });
-  await message({ text: 'Сыч, дай прозвище', reply_to_message: ownLine });
-  assert.equal(state.nicknameInputs[0].quote, ownLine.text);
-  assert.equal(storage.getNickname(-100, 45).name, 'Хранитель аптайма');
+  const from = { id: 45, first_name: 'Другой' };
+  const profile = { participantNotes: [{ messageId: 25, kind: 'интерес', text: 'Спортивное ориентирование' }] };
+  storage.getProfile = (chat, id) => chat === -100 && String(id) === '45' ? profile : {};
+  storage.findProfileByQuery = (chat, query) => ['@runner', '45'].includes(query)
+    ? { userId: '45', username: '@Runner' } : null;
+  await message({ text: 'Сыч, дай прозвище @Runner' });
+  assert.equal(storage.getNickname(-100, 45).name, 'Аптаймыч');
+  assert.match(state.sent.at(-1).content.html, /@Runner.*Аптаймыч.*Почему так\?.*сервер всё бодрствует/);
+  const other = await message({ text: 'Я выращиваю орхидеи дома.', from });
+  await message({ text: 'Сыч, дай прозвище', reply_to_message: other });
+  assert.match(state.sent.at(-1).content.html, /Другой.*Сервант.*Почему так\?.*Сервер в шкафу/);
+  const saved = storage.getNickname(-100, 45);
+  assert.equal(saved.reason, 'Сервер в шкафу напомнил мне сервант.');
+  await message({ text: 'Сыч, придумай ему прозвище', reply_to_message: { from, sticker: {} } });
+  await message({ text: 'Сыч, придумай прозвище 45' });
+  assert.equal(state.nicknameInputs.length, 4);
+  for (const { material } of state.nicknameInputs) {
+    assert.deepEqual(material.notes, [{ kind: 'интерес', text: 'Спортивное ориентирование' }]);
+    assert.doesNotMatch(JSON.stringify(material), /орхидеи|Runner|Другой/);
+  }
   assert.equal(storage.getNickname(-100, 999), undefined);
-  assert.match(state.sent.at(-1).content.html, /Другой.*Хранитель аптайма/);
-  await message({ text: 'Сыч, убери моё прозвище', from: ownLine.from });
+  await message({ text: 'Сыч, убери моё прозвище', from });
   assert.equal(storage.getNickname(-100, 45), null);
+});
+
+test('a saved explanation deleted while a lookup is being delivered cancels that delivery', async () => {
+  const { state, message, storage } = harness();
+  const saved = { name: 'Чаеплой', reason: 'Пока сервер обновлялся, заварился чай.', updatedAt: Date.now() };
+  storage.setNickname(-100, 999, saved);
+  const checks = [];
+  state.sendResponder = (content, chat, opts) => {
+    checks.push(opts.shouldSend());
+    delete saved.reason;
+    checks.push(opts.shouldSend());
+  };
+  await message({ text: 'Сыч, моё прозвище' });
+  assert.deepEqual(checks, [true, false]);
+});
+
+test('nickname never falls back to reply text, recent messages or group topic alone', async () => {
+  const { state, message, storage } = harness();
+  const other = await message({ text: 'Завёл сервер скрепкой.', from: { id: 45, first_name: 'Другой' } });
+  await message({ text: 'Сыч, дай прозвище', reply_to_message: other });
+  assert.match(state.sent.at(-1).content.html, /мало сохранённых/);
+  await message({ text: 'Сыч, дай прозвище', from: other.from });
+  assert.match(state.sent.at(-1).content.html, /запомни интерес/);
+  storage.getProfile = () => ({ participantNotes: [{ messageId: 2, kind: 'интерес', text: 'Чай' }] });
+  await message({ text: 'Сыч, дай прозвище @unknown' });
+  for (const fields of [{ forward_origin: {} }, { message_thread_id: 185 }, { chat: { id: -200 } }, { sender_chat: {} }]) {
+    await message({ text: 'Сыч, дай прозвище', reply_to_message: { ...other, ...fields } });
+  }
+  await message({ text: 'Сыч, дай прозвище', forward_origin: {} });
+  assert.equal(state.nicknameInputs, undefined);
+  assert.equal(storage.getNickname(-100, 45), undefined);
+});
+
+test('an explicit request replaces a legacy multi-word name while lookup and subsequent requests preserve it', async () => {
+  const { state, storage, message } = harness();
+  storage.setNickname(-100, 999, { name: 'Хранитель аптайма', updatedAt: Date.now() });
+  storage.getProfile = () => ({ participantNotes: [{ messageId: 12, kind: 'проект', text: 'Сервер' }] });
+  await message({ text: 'Сыч, моё прозвище' });
+  assert.match(state.sent.at(-1).content.html, /Хранитель аптайма/);
+  assert.doesNotMatch(state.sent.at(-1).content.html, /Почему так/);
+  assert.equal(state.nicknameInputs, undefined);
+  await message({ text: 'Сыч, придумай мне прозвище' });
+  assert.equal(storage.getNickname(-100, 999).name, 'Сервант');
+  assert.match(state.sent.at(-1).content.html, /<b>Сервант<\/b>.*Почему так\?.*<br\/>Сервер в шкафу/);
+  await message({ text: 'Сыч, моё прозвище' });
+  assert.match(state.sent.at(-1).content.html, /Сервант.*Почему так\?.*Сервер в шкафу/);
+  await message({ text: 'Сыч, придумай мне прозвище' });
+  assert.equal(state.nicknameInputs.length, 1);
+});
+
+test('nickname failures give specific feedback and a failed refresh keeps the saved explanation', async () => {
+  const { state, storage, ai, message } = harness();
+  storage.getProfile = () => ({ participantNotes: [{ messageId: 12, kind: 'проект', text: 'Сервер' }] });
+  const saved = { name: 'Ребутыч', reason: 'Лечит сервер перезагрузкой.', updatedAt: 1 };
+  storage.setNickname(-100, 999, saved);
+  for (const [error, pattern] of [
+    ['INVALID_FORMAT', /с объяснением/], ['TIMEOUT', /не успел/], ['DUPLICATE', /прежнее прозвище/],
+    ['NO_HOOK', /зацепку/], ['API_ERROR', /ответ от ИИ/],
+  ]) {
+    ai.generateNickname = async () => ({ error });
+    await message({ text: 'Сыч, смени моё прозвище' });
+    assert.match(state.sent.at(-1).content.html, pattern);
+    assert.equal(storage.getNickname(-100, 999), saved);
+  }
+  await message({ text: 'Сыч, моё прозвище' });
+  assert.match(state.sent.at(-1).content.html, /Ребутыч.*Почему так.*Лечит сервер/);
+});
+
+test('a late nickname cannot overwrite removal, deletion, mute or a previous name after AI failure', async () => {
+  for (const change of ['remove', 'delete', 'mute', 'failure', 'forget']) {
+    const { state, storage, ai, message } = harness();
+    const profile = { participantNotes: [{ messageId: 42, kind: 'проект', text: 'Планетарий' }] };
+    storage.getProfile = () => profile;
+    storage.setNickname(-100, 999, { name: 'Старое', updatedAt: Date.now() });
+    const gate = deferred();
+    ai.generateNickname = () => gate.promise;
+    const pending = message({ text: 'Сыч, смени моё прозвище' });
+    await new Promise(setImmediate);
+    if (change === 'remove') await message({ text: 'Сыч, убери моё прозвище' });
+    if (change === 'delete') profile.forgottenMemoryIds = [42];
+    if (change === 'mute') state.muted = true;
+    if (change === 'forget') await message({ text: '/forget_me@Siitch_bot' });
+    gate.resolve(change === 'failure' ? '' : { name: 'Новое', reason: 'Запоздалая заметка.' });
+    await pending;
+    assert.equal(storage.getNickname(-100, 999)?.name, change === 'remove' ? undefined : 'Старое');
+    assert.ok(!state.sent.some(sent => sent.content.html?.includes('Запоздалая заметка')));
+  }
 });
 
 test('absurd startup collects three objects from different players and defends the same pitch', async () => {

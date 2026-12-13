@@ -12,7 +12,7 @@ const { isForgetMeRequest } = require('../utils/privacy');
 const {
   shouldHandleProfileQuery, parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence,
   renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, renderExperts,
-  recentPassportSources, insightMaterial, sampleMemory,
+  passportInsightSources, insightMaterial, sampleMemory, parseNicknameCommand, nicknameContext,
 } = require('../utils/profile-query');
 const { resolveAddressedCommand } = require('../utils/commands');
 const { PendingReminders, reminderConfirmation } = require('../utils/reminders');
@@ -42,7 +42,7 @@ function nextReportTurn(chatId, userId, action) {
   return turn;
 }
 const NICKNAME_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
-const SOCIAL_COMMAND = /^\s*сыч[\s,]+(оспорь|рассуди\s+нас|(?:дай|придумай)(?:\s+(?:мне|ему|ей))?\s+прозвище|мо[её]\s+прозвище|смени\s+мо[её]\s+прозвище|убери\s+мо[её]\s+прозвище)[.?!\s]*$/i;
+const SOCIAL_COMMAND = /^\s*сыч[\s,]+(оспорь|рассуди\s+нас)[.?!\s]*$/i;
 const analysisBuffers = {};
 const chatAnalysisBuffers = {}; // Буфер для анализа профиля чата
 const activeProfileDrains = new Set();
@@ -834,69 +834,112 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       || formatMemory(passport, msg.chat, {
         page: memoryCommand.page, own, escapeHtml, turn,
         recent: own && action === 'passport'
-          ? recentPassportSources(chatHistory[historyKey] || [], passport.profile, userId, profileScope, turn) : [],
+          ? passportInsightSources(chatHistory[historyKey] || [], passport.profile, userId, profileScope, turn) : [],
       });
     return await withInsight(action, report, turn, canSend);
   }
 
   const socialCommand = sceneEnabled ? text.match(SOCIAL_COMMAND)?.[1].toLowerCase()
     .replace(/ё/g, 'е').replace(/\s+/g, ' ') : null;
-  if (socialCommand) {
+  const nicknameCommand = sceneEnabled ? parseNicknameCommand?.(text) : null;
+  if (socialCommand || nicknameCommand) {
     const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
     if (!current()) return;
-    const reply = quotedSocialMessage(msg, threadId);
-    const history = (chatHistory[historyKey] || []).filter(entry => entry.messageId
-      && entry.socialScope === profileScope && entry.text?.trim() && !profileDeletionPending(entry.userId)
-      && !storage.isBanned(entry.userId, chatId));
     const delivery = { ...replyOpts(msg, threadId), strictDelivery: true };
     const say = (message, shouldSend = current, markdown = false) => sendRich(bot, chatId,
       markdown ? { markdown: message } : { html: '<p>' + escapeHtml(message) + '</p>' },
       { ...delivery, shouldSend }).catch(() => null);
 
-    if (socialCommand.endsWith('прозвище')) {
-      const byReply = /^(?:дай|придумай)(?: (?:ему|ей))? прозвище$/.test(socialCommand);
-      const hint = 'Подойдёт реплика с шуткой, увлечением или конкретным поступком. Например, «Я починил сервер скрепкой».';
-      if (byReply && (!reply || reply.forwarded)) {
-        return say('Ответь «Сыч, дай прозвище» на текст или подпись участника. ' + hint);
+    if (nicknameCommand) {
+      if (msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) return;
+      const { action, target, byReply } = nicknameCommand;
+      let targetId = String(userId);
+      let label;
+      let revision = userMemoryRevision;
+      const member = target ? storage.findProfileByQuery(chatId, target) : null;
+      if (target) {
+        if (!member || (target.startsWith('@') && member.username?.toLowerCase() !== target)) {
+          return say('Не нашёл этого участника в памяти чата.');
+        }
+        targetId = String(member.userId);
+        label = member.username || 'участника';
+        revision = memoryRevision(targetId);
+      } else if (byReply && (msg.reply_to_message || byReply === 'required')) {
+        // A reply selects an author, even on a sticker. Its text never enters the prompt.
+        const reply = msg.reply_to_message;
+        if (!reply?.from?.id || reply.from.is_bot || reply.sender_chat || reply.business_connection_id
+            || reply.forward_origin || reply.forward_from || reply.forward_from_chat || reply.forward_sender_name
+            || (reply.chat?.id != null && reply.chat.id !== chatId)
+            || (reply.message_thread_id != null && reply.message_thread_id !== threadId)) {
+          return say('Укажи участника по имени, например «Сыч, дай прозвище @username», или ответь на его сообщение в этой теме.');
+        }
+        targetId = String(reply.from.id);
+        label = reply.from.first_name || 'участника';
+        revision = repliedAuthorRevision;
       }
-      const targetId = byReply ? reply.userId : String(userId);
-      const targetCurrent = () => current() && (!byReply || (!profileDeletionPending(targetId)
-        && memoryRevision(targetId) === repliedAuthorRevision && !storage.isBanned(targetId, chatId)));
+      const own = targetId === String(userId);
+      const targetCurrent = () => current() && !profileDeletionPending(targetId)
+        && memoryRevision(targetId) === revision && (own || !storage.isBanned(targetId, chatId));
       if (!targetCurrent()) return;
       const requestKey = JSON.stringify([chatId, targetId]);
       const saved = storage.getNickname(chatId, targetId);
       const previous = saved?.name || '';
-      if (socialCommand === 'убери мое прозвище') {
+      if (action === 'remove') {
         nicknameRequests.delete(requestKey);
         if (saved) storage.setNickname(chatId, targetId, null);
         return say(previous ? 'Убрал твоё прозвище в этом чате.' : 'У тебя пока нет прозвища.');
       }
-      const show = () => say(previous ? 'Твоё прозвище здесь — ' + previous + '.'
-        : 'Пока прозвища нет. Напиши «Сыч, придумай мне прозвище».');
-      const isLookup = socialCommand === 'мое прозвище';
+      const announce = (intro, nickname, guard) => {
+        const { name, reason } = nickname;
+        const html = '<p>' + escapeHtml(intro) + ' <b>' + escapeHtml(name) + '</b>.</p>'
+          + (reason ? '<p><b>🦉 Почему так?</b><br/>' + escapeHtml(reason) + '</p>' : '');
+        const shouldSend = () => guard() && storage.getNickname(chatId, targetId) === nickname && nickname.reason === reason;
+        return sendRich(bot, chatId, { html }, { ...delivery, shouldSend }).catch(() => null);
+      };
+      const show = () => previous ? announce('Твоё прозвище здесь —', saved, targetCurrent)
+        : say('Пока прозвища нет. Напиши «Сыч, придумай мне прозвище».', targetCurrent);
+      const isLookup = action === 'show';
       if (isLookup && (!saved || Date.now() - saved.updatedAt < NICKNAME_REFRESH_MS)) return show();
-      if (saved && /^(?:дай|придумай) мне прозвище$/.test(socialCommand)) return show();
+      if (saved && own && action === 'assign' && !/\s/.test(previous)) return show();
       if (nicknameRequests.has(requestKey)) return;
-      const eligible = entry => entry.userId === String(userId) && !entry.forwarded
-        && (!isLookup || entry.messageId > saved.sourceMessageId);
-      const proof = byReply || (reply && eligible(reply)) ? reply
-        : history.findLast(entry => eligible(entry) && entry.text.trim().length >= 12);
-      if (!proof) return isLookup ? show() : say('Ответь этой командой на свою реплику. ' + hint);
+      const profile = storage.getProfile(chatId, targetId);
+      const chat = storage.getChatProfile(chatId);
+      const { topic, style } = chat;
+      const context = nicknameContext(member ? { ...profile, ...member } : profile, chat, targetId);
+      if (!context) return isLookup ? show() : say(own
+        ? 'Пока мало материала в памяти этой группы. Расскажи об увлечении или напиши «Сыч, запомни интерес: астрономия».'
+        : 'Пока мало сохранённых реплик и записей об этом участнике в этой группе.', targetCurrent);
+      if (isLookup && context.sourceMessageId <= (saved.sourceMessageId || 0)) return show();
       const request = {};
       nicknameRequests.set(requestKey, request);
-      const stillCurrent = () => targetCurrent() && nicknameRequests.get(requestKey) === request;
+      const forgotten = profile.forgottenMemoryIds;
+      const notes = profile.participantNotes;
+      const stillCurrent = () => {
+        if (!targetCurrent() || nicknameRequests.get(requestKey) !== request
+            || profile.forgottenMemoryIds !== forgotten || profile.participantNotes !== notes) return false;
+        const latest = storage.getChatProfile(chatId);
+        return latest.topic === topic && latest.style === style;
+      };
       startTyping();
       try {
-        const nickname = await ai.generateNickname(proof.text.slice(0, 1000), previous);
+        const candidate = await ai.generateNickname(context.material, previous, stillCurrent);
         if (!stillCurrent()) return;
-        if (!nickname || nickname.toLowerCase() === previous.toLowerCase()) {
-          return await (isLookup ? show()
-            : say('По этой реплике прозвище не получилось. ' + hint, stillCurrent));
+        if (!candidate?.name || !candidate.reason || candidate.name.toLowerCase() === previous.toLowerCase()) {
+          if (isLookup) return await show();
+          const message = {
+            NO_HOOK: own
+              ? 'Пока не нашёл зацепку для шутки. Подскажи увлечение командой «Сыч, запомни интерес: астрономия».'
+              : 'Пока не нашёл в репликах этого участника зацепку для доброй шутки.',
+            DUPLICATE: 'В голову лезет только прежнее прозвище. Оставлю его.',
+            INVALID_FORMAT: 'Не получилось подобрать короткое прозвище с объяснением. Попробуй ещё раз.',
+            TIMEOUT: 'ИИ не успел ответить. Попробуй ещё раз чуть позже.',
+          }[candidate?.error] || 'Сейчас не удалось получить ответ от ИИ для прозвища. Попробуй позже.';
+          return await say(message, stillCurrent);
         }
-        storage.setNickname(chatId, targetId, { name: nickname, sourceMessageId: proof.messageId, updatedAt: Date.now() });
-        return await say(byReply && targetId !== String(userId)
-          ? 'Новое прозвище для ' + reply.role + ' — ' + nickname + '.'
-          : 'В этом чате ты теперь ' + nickname + '.', stillCurrent);
+        const nickname = { name: candidate.name, reason: candidate.reason, reasonSourceIds: context.reasonSourceIds,
+          sourceMessageId: context.sourceMessageId, updatedAt: Date.now() };
+        storage.setNickname(chatId, targetId, nickname);
+        return await announce(own ? 'В этом чате ты теперь' : 'Новое прозвище для ' + label + ' —', nickname, stillCurrent);
       } catch {
         if (stillCurrent()) return isLookup ? await show()
           : await say('Сейчас не получилось придумать прозвище. Попробуй позже.', stillCurrent);
@@ -905,6 +948,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       }
     }
 
+    const reply = quotedSocialMessage(msg, threadId);
+    const history = (chatHistory[historyKey] || []).filter(entry => entry.messageId
+      && entry.socialScope === profileScope && entry.text?.trim() && !profileDeletionPending(entry.userId)
+      && !storage.isBanned(entry.userId, chatId));
     const judge = socialCommand === 'рассуди нас';
     const anchorCurrent = () => current() && (!repliedAuthorId || (!profileDeletionPending(repliedAuthorId)
       && memoryRevision(repliedAuthorId) === repliedAuthorRevision && !storage.isBanned(repliedAuthorId, chatId)));
