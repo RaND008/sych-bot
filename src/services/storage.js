@@ -1,6 +1,10 @@
 const fs = require('fs');
 const path = require('path');
-const { mergeProfileEvidence, MAX_RELATIONSHIP_DELTA } = require('../utils/profile-evidence');
+const { mergeProfileEvidence, profileSourceData, MAX_RELATIONSHIP_DELTA } = require('../utils/profile-evidence');
+const { MAX_NOTES, MAX_CHANGES, validNote, participantNotes, appendMemory, memoryEntryForgotten, removeMemoryEntry } = require('../utils/participant-memory');
+const { findExperts } = require('../utils/participant-reports');
+const { feedingTurn } = require('../utils/feeding');
+const { recordActivity } = require('./group-events');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, '../../data');
 const debounce = require('lodash.debounce');
@@ -521,6 +525,9 @@ class StorageService {
   _initializeChatModeration(chat) {
     if (!Array.isArray(chat.mutedTopics)) chat.mutedTopics = [];
     if (!chat.users || typeof chat.users !== 'object') chat.users = {};
+    if (!chat.userStats || typeof chat.userStats !== 'object' || Array.isArray(chat.userStats)) {
+      chat.userStats = {};
+    }
     if (typeof chat.muted !== 'boolean') chat.muted = false;
     if (!chat.bannedUsers || typeof chat.bannedUsers !== 'object' || Array.isArray(chat.bannedUsers)) {
       chat.bannedUsers = {};
@@ -529,11 +536,26 @@ class StorageService {
 
   getChat(chatId) {
     if (!this.data.chats[chatId]) {
-      this.data.chats[chatId] = { mutedTopics: [], users: {}, muted: false, bannedUsers: {} };
+      this.data.chats[chatId] = { mutedTopics: [], users: {}, userStats: {}, muted: false, bannedUsers: {} };
       this.save();
     }
     this._initializeChatModeration(this.data.chats[chatId]);
     return this.data.chats[chatId];
+  }
+
+  getNickname(chatId, userId) {
+    return this.data.chats[chatId]?.nicknames?.[userId] || null;
+  }
+
+  setNickname(chatId, userId, nickname) {
+    const chat = this.getChat(chatId);
+    if (nickname) {
+      chat.nicknames ||= {};
+      chat.nicknames[userId] = nickname;
+    } else if (chat.nicknames) {
+      delete chat.nicknames[userId];
+    }
+    this.save();
   }
 
   // Новый метод для обновления названия чата везде
@@ -556,16 +578,72 @@ class StorageService {
     }
   }
 
-  trackUser(chatId, user) {
-    if (user.is_bot) return;
+  trackUser(chatId, user, { threadId = null, now = Date.now(), activityId, activityTopic = threadId } = {}) {
+    if (!user || user.is_bot) return;
     const chat = this.getChat(chatId);
     // Сохраняем юзернейм или имя для поиска
     const name = user.username ? `@${user.username}` : (user.first_name || "Анон");
-    
+    let changed = false;
+
     if (!chat.users[user.id] || chat.users[user.id] !== name) {
       chat.users[user.id] = name;
-      this.save();
+      changed = true;
     }
+
+    const uid = String(user.id);
+    if (/^[1-9]\d*$/.test(uid)) {
+      const ts = Number.isFinite(now) && now > 0 ? now : Date.now();
+      const prev = chat.userStats[uid] && typeof chat.userStats[uid] === 'object' && !Array.isArray(chat.userStats[uid])
+        ? chat.userStats[uid]
+        : null;
+      const stats = prev || { firstSeen: ts, lastSeen: ts, messages: 0, topics: {} };
+      if (!Number.isFinite(stats.firstSeen) || stats.firstSeen <= 0) stats.firstSeen = ts;
+      stats.lastSeen = ts;
+      stats.messages = (Number.isFinite(stats.messages) ? stats.messages : 0) + 1;
+      if (threadId !== null && threadId !== undefined) {
+        if (!stats.topics || typeof stats.topics !== 'object' || Array.isArray(stats.topics)) stats.topics = {};
+        const tid = String(threadId);
+        if (Object.prototype.hasOwnProperty.call(stats.topics, tid) || Object.keys(stats.topics).length < 16) {
+          stats.topics[tid] = (Number.isFinite(stats.topics[tid]) ? stats.topics[tid] : 0) + 1;
+        }
+      }
+      if (validMessageId(activityId)) recordActivity(stats, ts, activityTopic, activityId);
+      chat.userStats[uid] = stats;
+      changed = true;
+    }
+
+    if (changed) this.save();
+  }
+
+  commitGroupEvent(chatId, events, participant) {
+    const chat = this.getChat(chatId);
+    const updated = { ...chat, events };
+    if (participant) updated.userStats = { ...chat.userStats, [participant.id]: participant.stats };
+    atomicWriteJsonSync(this.paths.db, { ...this.data, chats: { ...this.data.chats, [chatId]: updated } });
+    Object.assign(chat, updated);
+  }
+
+  playFeeding(chatId, userId, messageId, command, now = Date.now()) {
+    const chat = this.getChat(chatId);
+    if (!validMessageId(messageId) || !chat.userStats[userId]) return { duplicate: true };
+    const result = feedingTurn(chat, command, { chatId, userId, messageId, now });
+    if (!result.kitchen) return result;
+
+    // Commit the meal and all team rewards in one snapshot before replying.
+    const userStats = { ...chat.userStats, [userId]: { ...chat.userStats[userId], cook: result.cook } };
+    for (const id of result.rewards) {
+      const { cook } = userStats[id];
+      userStats[id] = { ...userStats[id], cook: { ...cook, feathers: cook.feathers + 3 } };
+    }
+    const updated = { ...chat, userStats, kitchen: result.kitchen };
+    try {
+      atomicWriteJsonSync(this.paths.db, { ...this.data, chats: { ...this.data.chats, [chatId]: updated } });
+    } catch {
+      console.error('[FEEDING] SAVE_FAILED');
+      return { html: '<p>Не удалось сохранить порцию. Попробуй ещё раз.</p>' };
+    }
+    Object.assign(chat, updated);
+    return { html: result.html };
   }
 
   getRandomUser(chatId) {
@@ -661,6 +739,72 @@ class StorageService {
     return result;
   }
 
+  getParticipantPassport(chatId, userId, name) {
+    const chat = this.data.chats[chatId];
+    const profile = this.profiles[chatId]?.[userId] || {};
+    const source = profileSourceData(profile, name || chat?.users?.[userId] || 'Участник');
+    return {
+      name: source.displayName,
+      nickname: this.getNickname(chatId, userId)?.name,
+      stats: chat?.userStats?.[userId],
+      profile,
+      relationship: source.relationship,
+      relationshipLabel: source.relationshipStyle.label,
+    };
+  }
+
+  findChatExperts(chatId, topic, isEligible) {
+    return findExperts(this.profiles[chatId] || {}, this.data.chats[chatId]?.users || {}, topic, isEligible);
+  }
+
+  rememberParticipantNote(chatId, userId, note, previousId) {
+    if (!/^[1-9]\d*$/.test(String(userId))) return false;
+    if (note.sourceMessageId && (this.forgottenUntil.get(String(userId)) || 0) > Date.now()) return false;
+    const profile = this.profiles[chatId]?.[userId] || {};
+    const notes = participantNotes(profile);
+    if (notes.some(entry => entry.messageId === note.messageId)) return true;
+    const previous = previousId == null ? null : notes.find(entry => entry.messageId === previousId && !entry.superseded);
+    if (previousId != null && (!previous || previousId >= note.messageId)) return false;
+    if (previous?.sourceMessageId) return false;
+    const proposed = previous ? { ...note, kind: previous.kind, previousId } : note;
+    if (!validNote(proposed) || memoryEntryForgotten(profile, proposed.messageId)
+      || (proposed.sourceMessageId && memoryEntryForgotten(profile, proposed.sourceMessageId))) return false;
+    if (proposed.sourceMessageId && Array.isArray(profile.forgottenMemorySources)
+      && profile.forgottenMemorySources.includes(`${proposed.kind}:${proposed.sourceMessageId}`)) return false;
+    if (proposed.sourceMessageId && notes.some(entry => entry.kind === proposed.kind
+      && entry.sourceMessageId === proposed.sourceMessageId)) return 'duplicate-source';
+    const currentNotes = previous ? notes.map(entry => entry === previous ? { ...entry, superseded: true } : entry) : notes;
+    this.profiles[chatId] ||= {};
+    profile.participantNotes = appendMemory(currentNotes, proposed, MAX_NOTES);
+    this.profiles[chatId][userId] = profile;
+    this.saveProfiles();
+    return true;
+  }
+
+  forgetParticipantEntry(chatId, userId, messageId) {
+    const profile = this.profiles[chatId]?.[userId];
+    if (!profile || !validMessageId(messageId)
+      || (!removeMemoryEntry(profile, messageId) && !memoryEntryForgotten(profile, messageId))) return false;
+    this.saveProfiles();
+    this.saveProfilesDebounced.flush();
+    try {
+      if (fs.existsSync(this.paths.backups)) {
+        for (const entry of fs.readdirSync(this.paths.backups, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.includes('.tmp-')) continue;
+          const file = path.join(this.paths.backups, entry.name, 'profiles.json');
+          if (!fs.existsSync(file)) continue;
+          const profiles = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const saved = profiles?.[chatId]?.[userId];
+          if (saved && removeMemoryEntry(saved, messageId)) atomicWriteJsonSync(file, profiles);
+        }
+      }
+    } catch {
+      console.error('[PARTICIPANT MEMORY] BACKUP_ENTRY_REMOVAL_FAILED');
+      return 'backup-failed';
+    }
+    return true;
+  }
+
   // Массовое обновление (после анализа) с очередью для предотвращения race condition
   bulkUpdateProfiles(chatId, updatesMap, { isCurrent = () => true } = {}) {
     // Добавляем обновление в очередь, чтобы избежать одновременных изменений
@@ -691,7 +835,8 @@ class StorageService {
         // Legacy fields remain readable but model prose can no longer overwrite them.
         // New factual memory consists only of validated quotations with provenance.
         if (Array.isArray(data.factEvidence)) {
-          const merged = mergeProfileEvidence(current.factEvidence, data.factEvidence, userId);
+          const incoming = data.factEvidence.filter(entry => !memoryEntryForgotten(current, entry?.messageId));
+          const merged = mergeProfileEvidence(current.factEvidence, incoming, userId);
           if (merged.length) { current.factEvidence = merged; changed = true; }
         }
         // Absolute model scores and bare attitudes are deliberately ignored.
@@ -709,6 +854,11 @@ class StorageService {
               ? Math.max(0, Math.min(100, current.relationship)) : 50;
             const after = Math.max(0, Math.min(100, before + event.delta));
             current.relationship = after;
+            if (event.publicGroup === true && before !== after && !memoryEntryForgotten(current, event.messageId)) {
+              current.relationshipHistory = appendMemory(current.relationshipHistory, {
+                messageId: event.messageId, date: event.date, delta: after - before, after,
+              }, MAX_CHANGES);
+            }
             if (event.messageId > latestId && typeof event.attitude === 'string' && event.attitude.trim() && event.attitude.length <= 400) {
               current.attitude = event.attitude.trim();
             }
@@ -737,10 +887,15 @@ class StorageService {
       }
     }
     for (const [chatId, chat] of Object.entries(this.data.chats || {})) {
-      if (!chat?.users || !Object.prototype.hasOwnProperty.call(chat.users, targetId)) continue;
+      const hasUser = chat?.users && Object.prototype.hasOwnProperty.call(chat.users, targetId);
+      const hasStats = chat?.userStats && Object.prototype.hasOwnProperty.call(chat.userStats, targetId);
+      const hasNickname = chat?.nicknames && Object.prototype.hasOwnProperty.call(chat.nicknames, targetId);
+      if (!hasUser && !hasStats && !hasNickname) continue;
       affectedChatIds.add(String(chatId));
-      const trackedName = String(chat.users[targetId] || '');
-      if (trackedName.startsWith('@')) usernamesToRemove.add(trackedName.slice(1).toLowerCase());
+      if (hasUser) {
+        const trackedName = String(chat.users[targetId] || '');
+        if (trackedName.startsWith('@')) usernamesToRemove.add(trackedName.slice(1).toLowerCase());
+      }
     }
 
     // Старые фоновые анализаторы могут закончить работу уже после команды удаления.
@@ -791,9 +946,20 @@ class StorageService {
         if (chat?.bannedUsers && Object.prototype.hasOwnProperty.call(chat.bannedUsers, targetId)) {
           chat.bannedUsers[targetId] = 'Banned by Admin';
         }
-        if (!chat?.users) continue;
-        if (Object.prototype.hasOwnProperty.call(chat.users, targetId)) {
+        let touched = false;
+        if (chat?.users && Object.prototype.hasOwnProperty.call(chat.users, targetId)) {
           delete chat.users[targetId];
+          touched = true;
+        }
+        if (chat?.userStats && Object.prototype.hasOwnProperty.call(chat.userStats, targetId)) {
+          delete chat.userStats[targetId];
+          touched = true;
+        }
+        if (chat?.nicknames && Object.prototype.hasOwnProperty.call(chat.nicknames, targetId)) {
+          delete chat.nicknames[targetId];
+          touched = true;
+        }
+        if (touched) {
           chatReferencesRemoved++;
           affectedChatIds.add(String(chatId));
           this.chatProfilesBlockedUntil.set(String(chatId), Date.now() + 5 * 60 * 1000);
@@ -905,10 +1071,17 @@ class StorageService {
               chat.bannedUsers[targetId] = 'Banned by Admin';
               dbChanged = true;
             }
-            if (!chat?.users || !Object.prototype.hasOwnProperty.call(chat.users, targetId)) continue;
-            const trackedName = String(chat.users[targetId] || '');
-            if (trackedName.startsWith('@')) snapshotUsernames.add(trackedName.slice(1).toLowerCase());
-            delete chat.users[targetId];
+            const hasUser = chat?.users && Object.prototype.hasOwnProperty.call(chat.users, targetId);
+            const hasStats = chat?.userStats && Object.prototype.hasOwnProperty.call(chat.userStats, targetId);
+            const hasNickname = chat?.nicknames && Object.prototype.hasOwnProperty.call(chat.nicknames, targetId);
+            if (!hasUser && !hasStats && !hasNickname) continue;
+            if (hasUser) {
+              const trackedName = String(chat.users[targetId] || '');
+              if (trackedName.startsWith('@')) snapshotUsernames.add(trackedName.slice(1).toLowerCase());
+              delete chat.users[targetId];
+            }
+            if (hasStats) delete chat.userStats[targetId];
+            if (hasNickname) delete chat.nicknames[targetId];
             snapshotAffectedChats.add(String(chatId));
             dbChanged = true;
           }
@@ -1007,6 +1180,67 @@ class StorageService {
     }
 
     return null;
+  }
+
+  getChatAnalysisSnapshot(chatId, { maxCore = 15, maxRecent = 10, maxQuotesPerUser = 4 } = {}) {
+    const chat = this.data.chats?.[chatId] || {};
+    const users = chat.users && typeof chat.users === 'object' ? chat.users : {};
+    const userStats = chat.userStats && typeof chat.userStats === 'object' ? chat.userStats : {};
+    const chatProfilesMap = this.profiles?.[chatId] && typeof this.profiles[chatId] === 'object' ? this.profiles[chatId] : {};
+
+    const allIds = new Set();
+    for (const uid of [...Object.keys(users), ...Object.keys(userStats), ...Object.keys(chatProfilesMap)]) {
+      if (/^[1-9]\d*$/.test(uid)) allIds.add(uid);
+    }
+
+    const topicIds = new Set();
+    const members = [];
+    for (const uid of allIds) {
+      const stats = userStats[uid] && typeof userStats[uid] === 'object' ? userStats[uid] : null;
+      if (stats?.topics && typeof stats.topics === 'object') {
+        for (const tid of Object.keys(stats.topics)) topicIds.add(tid);
+      }
+      const rawProfile = chatProfilesMap[uid] ? { ...chatProfilesMap[uid], userId: uid } : { userId: uid };
+      const source = profileSourceData(rawProfile, users[uid] || `TGID ${uid}`);
+      const quotes = source.selfReports.slice(-maxQuotesPerUser).map(entry => entry.quote.slice(0, 260));
+      const messages = Number.isFinite(stats?.messages) && stats.messages > 0 ? stats.messages : 0;
+      const firstSeenMs = Number.isFinite(stats?.firstSeen) && stats.firstSeen > 0 ? stats.firstSeen : 0;
+      const lastSeenMs = Number.isFinite(stats?.lastSeen) && stats.lastSeen > 0 ? stats.lastSeen : 0;
+      const formatDay = ts => (ts ? new Date(ts).toISOString().slice(0, 10) : null);
+
+      members.push({
+        label: source.displayName || `TGID ${uid}`,
+        messages,
+        firstSeen: formatDay(firstSeenMs),
+        lastSeen: formatDay(lastSeenMs),
+        firstSeenMs,
+        lastSeenMs,
+        relationship: source.relationship,
+        relationshipLabel: source.relationshipStyle.label,
+        attitude: source.attitude || '',
+        quotes,
+      });
+    }
+
+    const serializeMember = ({ firstSeenMs, lastSeenMs, ...item }) => item;
+    const core = members
+      .filter(m => m.messages > 0 || m.quotes.length > 0 || (m.attitude && m.attitude !== 'Нейтральное'))
+      .sort((a, b) => (b.messages - a.messages) || (b.quotes.length - a.quotes.length) || (b.lastSeenMs - a.lastSeenMs))
+      .slice(0, maxCore);
+    const coreLabels = new Set(core.map(m => m.label));
+    const recent = members
+      .filter(m => m.firstSeenMs > 0 && !coreLabels.has(m.label))
+      .sort((a, b) => b.firstSeenMs - a.firstSeenMs)
+      .slice(0, maxRecent);
+
+    return {
+      chatName: chat.chatName || chatProfilesMap._chatName || 'Чат',
+      chatProfile: this.getChatProfile(chatId),
+      trackedUsersCount: allIds.size,
+      topicsObserved: topicIds.size,
+      coreMembers: core.map(serializeMember),
+      recentMembers: recent.map(serializeMember),
+    };
   }
 
     // === БАН-ХАММЕР ===

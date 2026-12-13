@@ -134,6 +134,7 @@ function harness({ answer, send, download, publish, now, answerTimeoutMs, integr
       '../utils/privacy': { isForgetMeRequest: () => false }, '../utils/profile-query': {},
       '../utils/help': require('../src/utils/help'), '../utils/commands': require('../src/utils/commands'),
       '../utils/reminders': require('../src/utils/reminders'), '../services/documents': {},
+      '../utils/feeding': require('../src/utils/feeding'),
       '../utils/conversation-followups': require('../src/utils/conversation-followups'),
       '../utils/auto-tldr': require('../src/utils/auto-tldr'),
       '../services/publication': { createPublication: (botInstance, msg, target) => ({

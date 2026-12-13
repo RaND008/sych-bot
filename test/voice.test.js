@@ -398,6 +398,7 @@ test('message handler sends one voice card in the original topic and preserves f
     '../utils/privacy': { isForgetMeRequest: () => false }, '../utils/profile-query': {},
     '../utils/help': require('../src/utils/help'), '../utils/commands': {}, '../services/documents': {},
     '../utils/reminders': require('../src/utils/reminders'),
+    '../utils/feeding': require('../src/utils/feeding'),
     '../utils/conversation-followups': require('../src/utils/conversation-followups'),
     '../utils/auto-tldr': require('../src/utils/auto-tldr'),
   }, { setTimeout, clearTimeout, setInterval, clearInterval, Math: { ...Math, random: () => 1 } });

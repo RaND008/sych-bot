@@ -112,6 +112,10 @@ module.exports = {
   backupIntervalMs: positiveNumber(process.env.BACKUP_INTERVAL_HOURS, 24) * 60 * 60 * 1000,
   backupRetention: Math.floor(positiveNumber(process.env.BACKUP_RETENTION, 14)),
 
+  // === ЗАЩИТА ДОСТУПА В ГРУППАХ ===
+  groupAccessCacheTtlMs: positiveNumber(process.env.GROUP_ACCESS_CACHE_SECONDS, 60) * 1000,
+  groupAbsenceRecheckDelayMs: positiveNumber(process.env.GROUP_ABSENCE_RECHECK_MS, 2500),
+
   // === ВНЕШНИЙ КОНТЕНТ ===
   youtubeTranscriptMaxChars: Math.floor(positiveNumber(process.env.YOUTUBE_TRANSCRIPT_MAX_CHARS, 100000)),
   youtubeGeminiModel: process.env.YOUTUBE_GEMINI_MODEL || 'gemini-3.5-flash-lite',

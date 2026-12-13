@@ -28,3 +28,13 @@ my_files/
 
 # Local live-test recordings and reports (never production data)
 test-output/
+
+# Локальные копии проекта, архивы и настройки
+/.github/src/
+/UPDATE_INSTRUCTIONS.txt
+/*.zip
+.env.*
+!.env.example
+/.aws/
+/.codex/
+/.agents/

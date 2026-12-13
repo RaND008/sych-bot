@@ -58,6 +58,51 @@ test('profile updates retain legacy data and merge only evidence owned by the ta
   assert.equal(persisted.facts, 'Старая память');
 });
 
+test('participant memory tracks revisions and actual reputation changes, and scrubs deleted entries from backups', async () => {
+  const dataDir = makeTempDir('sych-participant-memory-');
+  const storage = new StorageService({ dataDir });
+  const date = 1790000000;
+  assert.equal(storage.rememberParticipantNote(-100, 42, { messageId: 21, kind: 'проект', text: 'Собираю первый сервер', date }), true);
+  assert.equal(storage.rememberParticipantNote(-100, 43, { messageId: 22, text: 'Чужая правка', date }, 21), false);
+  assert.equal(storage.rememberParticipantNote(-100, 42, { messageId: 23, text: 'Сервер готов', date }, 21), true);
+  assert.equal(storage.rememberParticipantNote(-100, 42, { messageId: 24, text: 'Правка старой версии', date }, 21), false);
+  storage._applyProfileUpdates(-100, { 42: { relationshipEvent: { messageId: 25, delta: 3, date, publicGroup: true } } });
+  const profile = storage.getParticipantPassport(-100, 42, '@tester').profile;
+  assert.equal(profile.participantNotes[0].superseded, true);
+  assert.equal(profile.participantNotes[1].kind, 'проект');
+  assert.equal(profile.participantNotes[1].previousId, 21);
+  assert.deepEqual(profile.relationshipHistory, [{ messageId: 25, date, delta: 3, after: 53 }]);
+  assert.ok(storage.backupNow());
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 23), true);
+  assert.equal(profile.participantNotes.length, 1);
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 21), true);
+  await storage.bulkUpdateProfiles(-100, { 42: { factEvidence: [{ userId: '42', messageId: '21', quote: 'Собираю первый сервер' }] } });
+  assert.equal(profile.factEvidence, undefined);
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 25), true);
+  assert.equal(profile.relationship, 53);
+  assert.deepEqual(profile.relationshipHistory, []);
+  for (const name of fs.readdirSync(storage.paths.backups)) {
+    const snapshot = fs.readFileSync(path.join(storage.paths.backups, name, 'profiles.json'), 'utf8');
+    assert.doesNotMatch(snapshot, /первый сервер|Сервер готов|relationshipHistory[^\n]*messageId/);
+  }
+  const reloaded = new StorageService({ dataDir });
+  assert.deepEqual(reloaded.getProfile(-100, 42).participantNotes, []);
+});
+
+test('expert endorsements and legends deduplicate by original and cannot be re-added after forgetting', () => {
+  const storage = new StorageService({ dataDir: makeTempDir('sych-memory-experts-') });
+  const note = { messageId: 31, sourceMessageId: 20, text: 'Проверь DNS контейнера', kind: 'помощь', topic: 'Docker Compose' };
+  assert.equal(storage.rememberParticipantNote(-100, 42, note), true);
+  assert.equal(storage.rememberParticipantNote(-100, 42, { ...note, messageId: 32 }), 'duplicate-source');
+  assert.equal(storage.rememberParticipantNote(-100, 42, { ...note, kind: 'легенда', messageId: 32 }), true);
+  assert.equal(storage.findChatExperts(-100, 'docker', () => true)[0].count, 1);
+  assert.deepEqual(storage.findChatExperts(-101, 'docker', () => true), []);
+  assert.deepEqual(storage.findChatExperts(-100, 'docker', () => false), []);
+  assert.equal(storage.forgetParticipantEntry(-100, 42, 31), true);
+  assert.equal(storage.rememberParticipantNote(-100, 42, { ...note, messageId: 33 }), false);
+  assert.equal(storage.getParticipantPassport(-100, 42).profile.participantNotes[0].kind, 'легенда');
+});
+
 test('forgetting removes quoted profile evidence from live data and backup snapshots', async () => {
   const storage = new StorageService({ dataDir: makeTempDir('sych-profile-forget-') });
   storage.profiles = { '-100': { 42: { factEvidence: [
@@ -156,6 +201,8 @@ test('forgetUser removes persistent personal data across chats immediately', asy
     '42': { topic: 'приватный чат Tester' },
     '-300': { topic: 'не затронут' },
   };
+  storage.setNickname(-100, 42, { name: 'Тестовое прозвище', sourceMessageId: 10, updatedAt: 1 });
+  storage.setNickname(-100, 77, { name: 'Другое прозвище', sourceMessageId: 11, updatedAt: 1 });
   atomicWriteJsonSync(storage.paths.instructions, {
     tester: 'личная инструкция',
     other: 'оставить',
@@ -178,6 +225,8 @@ test('forgetUser removes persistent personal data across chats immediately', asy
   assert.equal(storage.profiles['-100']['42'], undefined);
   assert.equal(storage.profiles['-100']['77'].facts, 'другой');
   assert.equal(storage.data.chats['-100'].users['42'], undefined);
+  assert.equal(storage.getNickname(-100, 42), null);
+  assert.equal(storage.getNickname(-100, 77).name, 'Другое прозвище');
   assert.equal(storage.data.chats['42'], undefined);
   assert.equal(storage.data.reminders.length, 1);
   assert.equal(storage.chatProfiles['-100'], undefined);
@@ -193,6 +242,188 @@ test('forgetUser removes persistent personal data across chats immediately', asy
   assert.equal(JSON.parse(fs.readFileSync(path.join(backupDir, 'profiles.json'), 'utf8'))['42'], undefined);
   assert.equal(JSON.parse(fs.readFileSync(path.join(backupDir, 'db.json'), 'utf8')).reminders.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(path.join(backupDir, 'db.json'), 'utf8')).chats['42'], undefined);
+  const backupNicknames = JSON.parse(fs.readFileSync(path.join(backupDir, 'db.json'), 'utf8')).chats['-100'].nicknames;
+  assert.equal(backupNicknames['42'], undefined);
+  assert.equal(backupNicknames['77'].name, 'Другое прозвище');
   assert.equal(JSON.parse(fs.readFileSync(path.join(backupDir, 'chatProfiles.json'), 'utf8'))['-100'], undefined);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(backupDir, 'instructions.json'), 'utf8')), { other: 'оставить' });
+});
+
+test('feeding persists group recipes, limits portions and rewards each contributing cook once', async () => {
+  const dataDir = makeTempDir('sych-kitchen-');
+  let storage = new StorageService({ dataDir });
+  const start = Date.UTC(2026, 11, 12, 12);
+  for (const id of [41, 42, 43]) storage.trackUser(-101, { id });
+  storage.trackUser(-102, { id: 41 });
+  const feed = (user, id, minutes = 0) => storage.playFeeding(-101, user, id, { action: 'feed' }, start + minutes * 60000);
+  const stats = () => storage.getChat(-101).userStats;
+  assert.match(feed(41, 1).html, /60\/100/);
+  assert.equal(feed(41, 1).duplicate, true);
+  assert.match(feed(41, 2, 1).html, /29 мин/);
+  feed(41, 3, 30);
+  const before = stats()[41].cook.feathers;
+  assert.match(feed(41, 4, 60).html, /другой повар/);
+  assert.match(feed(42, 5, 60).html, /Блюдо дня готово/);
+  assert.equal(stats()[41].cook.feathers, before + 3);
+  assert.equal(stats()[41].cook.meals, 2);
+  assert.equal(storage.getChat(-102).kitchen, undefined);
+  storage.saveDebounced.flush();
+  storage = new StorageService({ dataDir });
+  assert.equal(feed(42, 5, 60).duplicate, true);
+  assert.match(storage.playFeeding(-101, 42, 6, { action: 'book' }, start + 3600000).html, /1\/7/);
+  feed(41, 7, 61);
+  assert.match(feed(41, 8, 92).html, /Три порции/);
+  assert.match(feed(41, 9, 1440).html, /15\/100/);
+  assert.equal(stats()[41].cook.meals, 1);
+  assert.ok(storage.backupNow());
+  await storage.forgetUser(41);
+  assert.equal(stats()[41], undefined);
+  for (const name of fs.readdirSync(storage.paths.backups)) {
+    const db = JSON.parse(fs.readFileSync(path.join(storage.paths.backups, name, 'db.json'), 'utf8'));
+    assert.equal(db.chats['-101'].userStats[41], undefined);
+  }
+  assert.equal(storage.getChat(-101).kitchen.completed, false);
+});
+
+test('group events respect quiet hours, muted topics, daily limits and reservations across restarts', async () => {
+  const { createGroupEvents } = require('../src/services/group-events');
+  const dataDir = makeTempDir('sych-events-');
+  let storage = new StorageService({ dataDir });
+  const hour = 3600000;
+  let now = Date.UTC(2026, 11, 14, 3, 45);
+  const sent = [];
+  const bot = {
+    requireGroupAccess: async () => {},
+    sendMessage: async (...args) => sent.push(args),
+    sendPoll: async (...args) => sent.push(args),
+  };
+  const makeEvents = () => createGroupEvents(bot, storage, 1, { clock: () => now, random: () => 0 });
+  let events = makeEvents();
+  const activity = id => storage.trackUser(-101, { id: 2 }, { threadId: 7, activityId: id, now });
+  activity(1);
+  await events.tick();
+  assert.equal(sent.length, 0);
+  now += hour / 4;
+  storage.toggleMute(-101, 7);
+  await events.tick();
+  assert.equal(sent.length, 0);
+  storage.toggleMute(-101, 7);
+  await Promise.all([events.tick(), events.tick()]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][3].message_thread_id, 7);
+  storage.saveDebounced.flush();
+  storage = new StorageService({ dataDir });
+  events = makeEvents();
+  now += 3 * hour;
+  await events.tick();
+  assert.equal(sent.length, 1);
+  now += hour;
+  activity(2);
+  await events.tick();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1][1], /мешочек/);
+  const claim = id => events.handle({ chat: { id: -101, type: 'supergroup' }, from: { id },
+    is_topic_message: true, message_thread_id: 7, text: 'Сыч, забираю' });
+  await Promise.all([claim(2), claim(2), claim(3), claim(4), claim(5)]);
+  const chat = storage.getChat(-101);
+  assert.equal(chat.events.gift.left, 0);
+  assert.equal(chat.userStats[2].cook.feathers, 2);
+  assert.equal(chat.userStats[5], undefined);
+  const before = sent.length;
+  now += 5 * hour;
+  activity(3);
+  await events.tick();
+  assert.equal(sent.length, before);
+  now += 24 * hour;
+  activity(4);
+  bot.sendMessage = bot.sendPoll = async () => { throw new Error('Unconfirmed'); };
+  await events.tick();
+  assert.equal(chat.events.count, 1);
+  assert.equal(chat.events.lastAt, now);
+  storage.saveDebounced.flush();
+});
+
+test('event settings require group administration and apply to the selected forum topic', async () => {
+  const { createGroupEvents } = require('../src/services/group-events');
+  const storage = new StorageService({ dataDir: makeTempDir('sych-event-settings-') });
+  const now = Date.UTC(2026, 11, 14, 7);
+  const sent = [];
+  const bot = {
+    requireGroupAccess: async () => {},
+    getChatMember: async (chat, id) => ({ status: id === 4 ? 'administrator' : 'member' }),
+    sendMessage: async (...args) => sent.push(args),
+  };
+  const events = createGroupEvents(bot, storage, 1, { clock: () => now, random: () => 0 });
+  const settings = (id, command) => events.handle({ chat: { id: -102, type: 'supergroup' }, from: { id },
+    is_topic_message: true, message_thread_id: 8, text: 'Сыч, события ' + command });
+  storage.trackUser(-102, { id: 5 }, { threadId: 3, now, activityId: 1 });
+  await settings(5, 'выключить');
+  assert.equal(storage.getChat(-102).events, undefined);
+  await settings(4, 'сюда');
+  await settings(1, 'гнездо выкл');
+  await settings(1, 'выключить');
+  await events.tick();
+  assert.equal(sent.length, 4);
+  await settings(1, 'включить');
+  await events.tick();
+  assert.equal(sent.at(-1)[2].message_thread_id, 8);
+  assert.match(sent.at(-1)[1], /мешочек/);
+  storage.saveDebounced.flush();
+});
+
+test('contextual group events use eligible activity, kitchen, milestones and calendar dates', async () => {
+  const { createGroupEvents } = require('../src/services/group-events');
+  const storage = new StorageService({ dataDir: makeTempDir('sych-context-events-') });
+  const hour = 3600000;
+  let now = Date.UTC(2026, 11, 14, 8);
+  const sent = [];
+  const bot = {
+    requireGroupAccess: async () => {},
+    sendMessage: async (chat, text) => sent.push(text),
+    sendPoll: async (chat, text) => sent.push(text),
+  };
+  const events = createGroupEvents(bot, storage, 1, { clock: () => now, random: () => 0 });
+  const chat = storage.getChat(-100);
+  const activity = (id, time = now) => storage.trackUser(-100, { id, username: 'test' + id },
+    { now: time, activityId: time });
+  activity(1, now - 7 * hour);
+  await events.tick();
+  assert.equal(sent.length, 0);
+  activity(1, now - hour);
+  await events.tick();
+  assert.match(sent.pop(), /покупка/);
+  now += 4 * hour;
+  chat.kitchen = { at: now - 2 * hour, energy: 20 };
+  activity(1);
+  await events.tick();
+  assert.match(sent.pop(), /холодильник/);
+  now += 20 * hour;
+  chat.kitchen = { at: now, energy: 100 };
+  activity(1);
+  activity(2);
+  activity(3);
+  await events.tick();
+  assert.match(sent.pop(), /экспедицию/);
+  now += 4 * hour;
+  chat.userStats[1].messages = 100;
+  activity(1);
+  await events.tick();
+  assert.equal(chat.userStats[1].voiceBadge, true);
+  now += 20 * hour;
+  activity(1);
+  storage.rememberParticipantNote(-100, 1, { kind: 'легенда', sourceMessageId: 3, messageId: 7,
+    text: 'Тестовая легенда', date: (now - 8 * 24 * hour) / 1000 });
+  await events.tick();
+  assert.match(sent.pop(), /Тестовая легенда/);
+  now = Date.UTC(2026, 11, 20, 8);
+  activity(1);
+  await events.tick();
+  assert.match(sent.pop(), /воскресный выпуск/);
+  now += 4 * hour;
+  activity(1);
+  chat.userStats[1].firstSeen = Date.UTC(2025, 11, 20, 8);
+  await events.tick();
+  assert.match(sent.pop(), /годовщина/);
+  storage.saveDebounced.flush();
+  storage.saveProfilesDebounced.flush();
 });

@@ -23,7 +23,7 @@ function loadIndex({ member = { status: 'member' }, error, knownChats = {}, stor
   };
   const dependencies = {
     'node-telegram-bot-api': { TelegramBot: function (token, settings) { options = settings; return bot; } },
-    './config': { telegramToken: '99:synthetic', botId: 99, adminId: 1, triggerRegex: /сыч/i },
+    './config': { telegramToken: '99:synthetic', botId: 99, adminId: 1, triggerRegex: /сыч/i, groupAbsenceRecheckDelayMs: 1, groupAccessCacheTtlMs: 60000 },
     './core/logic': { async processMessage(...args) { calls.processed.push(args); } },
     './services/storage': storage,
     './services/ai': { setBot() {} },
@@ -224,7 +224,7 @@ test('failed exit stays persisted and blocked, respects retry_after, and succeed
     },
   };
   const access = createGroupAccess(bot, 1, { pending, save: () => { saved = JSON.stringify(pending); },
-    now: () => clock, logger: quiet });
+    now: () => clock, recheckDelayMs: 0, logger: quiet });
   assert.equal(await access.check(-123), false);
   assert.equal(JSON.parse(saved)['-123'].retryAt, 61000);
   assert.equal(await access.check(-123), false);
@@ -364,7 +364,7 @@ test('a deactivated chat is retired only after Telegram confirms the bot itself 
     return { status: 'left' };
   };
   await f.handlers.message(f.message());
-  assert.deepEqual(lookedUp, [1, 99]);
+  assert.deepEqual(lookedUp, [1, 1, 99]);
   assert.equal(f.storage.data.groupDeparted['-123'], true);
   assert.equal(Object.keys(f.storage.data.groupExitPending).length, 0);
   assert.equal(f.calls.notices.length, 1);
@@ -466,4 +466,107 @@ test('index persists exit and notification queues through the real debounced sto
   const reloaded = new StorageService({ dataDir: directory });
   assert.equal(reloaded.data.groupDeparted['-123'], true);
   assert.deepEqual(reloaded.data.groupExitNotices, {});
+});
+
+test('transient absent status recovers on double-check without leaving', async () => {
+  const responses = [{ status: 'left' }, { status: 'member' }];
+  const left = [];
+  const logs = [];
+  const delays = [];
+  const access = createGroupAccess({
+    async getChatMember() { return responses.shift(); },
+    async leaveChat(id) { left.push(id); return true; },
+  }, 1, {
+    recheckDelayMs: 2500,
+    sleep: async ms => { delays.push(ms); },
+    logger: { log: line => logs.push(line), error: line => logs.push(line) },
+  });
+  assert.equal(await access.check(-123), true);
+  assert.deepEqual(delays, [2500]);
+  assert.deepEqual(left, []);
+  assert.ok(logs.includes('[GROUP ACCESS] RECHECK_RECOVERED chat=-123'));
+});
+
+test('network failure during absence recheck suspends work without leaving', async () => {
+  let attempt = 0;
+  const left = [];
+  const logs = [];
+  const access = createGroupAccess({
+    async getChatMember() {
+      if (++attempt === 1) return { status: 'left' };
+      throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    },
+    async leaveChat(id) { left.push(id); return true; },
+  }, 1, {
+    recheckDelayMs: 1,
+    logger: { log: line => logs.push(line), error: line => logs.push(line) },
+  });
+  assert.equal(await access.check(-123), false);
+  assert.deepEqual(left, []);
+  assert.deepEqual(logs, ['[GROUP ACCESS] CHECK_DEFERRED chat=-123 reason=TIMEOUT']);
+});
+
+test('pending OWNER_ABSENT exit cancels automatically when retry recheck finds owner present', async () => {
+  let clock = 1000;
+  let member = { status: 'left' };
+  let leaveAttempts = 0;
+  const pending = {};
+  const logs = [];
+  const access = createGroupAccess({
+    async getChatMember() { return member; },
+    async leaveChat() {
+      leaveAttempts++;
+      throw new Error('temporary network outage');
+    },
+  }, 1, {
+    pending,
+    now: () => clock,
+    recheckDelayMs: 0,
+    logger: { log: line => logs.push(line), error: line => logs.push(line) },
+  });
+  assert.equal(await access.check(-123), false);
+  assert.equal(leaveAttempts, 1);
+  assert.ok(pending['-123']);
+
+  member = { status: 'member' };
+  clock = 40000;
+  await access.retryExits();
+  assert.equal(leaveAttempts, 1, 'must not call leaveChat once owner is confirmed present');
+  assert.deepEqual(pending, {});
+  assert.ok(logs.includes('[GROUP ACCESS] EXIT_CANCELLED_OWNER_PRESENT chat=-123'));
+  assert.equal(await access.check(-123), true);
+});
+
+test('TTL cache reuses confirmed membership and invalidates on expiry or membership event', async () => {
+  let clock = 1000;
+  let lookups = 0;
+  const access = createGroupAccess({
+    async getChatMember() { lookups++; return { status: 'member' }; },
+    async leaveChat() { return true; },
+  }, 1, { now: () => clock, cacheTtlMs: 60000, logger: quiet });
+
+  for (let i = 0; i < 5; i++) assert.equal(await access.check(-123), true);
+  assert.equal(lookups, 1);
+
+  clock += 60001;
+  assert.equal(await access.check(-123), true);
+  assert.equal(lookups, 2);
+
+  await access.membership({ chat: { id: -123 }, old_chat_member: { status: 'member' }, new_chat_member: { status: 'administrator' } });
+  assert.equal(lookups, 3);
+});
+
+test('re-invitation clears stale undelivered exit notices', async () => {
+  const notices = { '-123': { name: 'Old group', reason: 'OWNER_ABSENT', result: 'left', retryAt: 0 } };
+  const departed = { '-123': true };
+  let notified = 0;
+  const access = createGroupAccess({
+    async getChatMember() { return { status: 'member' }; },
+    async leaveChat() { return true; },
+  }, 1, { notices, departed, notify: async () => { notified++; }, logger: quiet });
+
+  await access.membership({ chat: { id: -123 }, old_chat_member: { status: 'left' }, new_chat_member: { status: 'member' } });
+  assert.deepEqual(notices, {});
+  await access.retryExits();
+  assert.equal(notified, 0);
 });

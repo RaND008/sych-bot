@@ -6,6 +6,7 @@ const storage = require('./services/storage');
 const axios = require('axios');
 const { sendRich, escapeHtml } = require('./utils/rich');
 const { createReminderDelivery } = require('./services/reminder-delivery');
+const { createGroupEvents } = require('./services/group-events');
 const { ensureOwnerEphemeralCommands } = require('./services/ephemeral-commands');
 const { isPrivateWork, runPrivateWork } = require('./utils/private-context');
 const { createGroupAccess } = require('./services/group-access');
@@ -62,6 +63,8 @@ const groupAccess = createGroupAccess(bot, config.adminId, {
   pending: storage.data.groupExitPending,
   notices: storage.data.groupExitNotices,
   departed: storage.data.groupDeparted,
+  cacheTtlMs: config.groupAccessCacheTtlMs,
+  recheckDelayMs: config.groupAbsenceRecheckDelayMs,
   chatName: chatId => observedGroupNames.get(String(chatId))
     || storage.data.chats[chatId]?.chatName || 'Название неизвестно',
   async notify(chatId, notice) {
@@ -283,6 +286,8 @@ registerKnownGroupCommands().catch(() => console.error('[COMMANDS] Owner menu re
 
 // === ТИКЕР НАПОМИНАЛОК (Проверка каждую минуту) ===
 const deliverReminders = createReminderDelivery(bot, storage);
+const groupEvents = createGroupEvents(bot, storage, config.adminId);
+setInterval(() => groupEvents.tick().catch(() => console.error('[GROUP EVENT] TICK_FAILED')), 15 * 60000);
 setInterval(() => deliverReminders().catch(error => console.error(`[REMINDER TICK ERROR] ${error.message}`)), 60000);
 
 // Обработка ошибок поллинга
@@ -354,6 +359,13 @@ bot.on('message', async (msg) => {
 
   if (msg.ephemeral_message_id !== undefined) {
     await logic.processMessage(bot, msg);
+    return;
+  }
+
+  try {
+    if (await groupEvents.handle(msg)) return;
+  } catch {
+    console.warn('[GROUP EVENT] COMMAND_FAILED');
     return;
   }
 

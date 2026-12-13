@@ -56,6 +56,7 @@ function loadHandler() {
     '../utils/profile-query': {},
     '../utils/help': require('../src/utils/help'), '../utils/commands': { resolveAddressedCommand },
     '../utils/reminders': require('../src/utils/reminders'),
+    '../utils/feeding': require('../src/utils/feeding'),
     '../utils/conversation-followups': require('../src/utils/conversation-followups'),
     '../utils/auto-tldr': require('../src/utils/auto-tldr'),
     '../services/documents': {},

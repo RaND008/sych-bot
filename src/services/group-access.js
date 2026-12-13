@@ -2,8 +2,11 @@ const { withTimeout } = require('../utils/async');
 
 function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed = {}, botId,
   save = () => {}, notify = async () => {}, chatName = () => '', now = Date.now,
-  timeoutMs = 10000, logger = console } = {}) {
+  timeoutMs = 10000, cacheTtlMs = 60000, recheckDelayMs = 2500,
+  sleep = ms => new Promise(resolve => { const t = setTimeout(resolve, ms); if (typeof t.unref === 'function') t.unref(); }),
+  logger = console } = {}) {
   const blocked = new Set([...Object.keys(pending), ...Object.keys(departed)]);
+  const verifiedUntil = new Map();
   const checks = new Map();
   const exits = new Map();
   const epochs = new Map();
@@ -17,6 +20,11 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
   function isAbsent(member) {
     return ['left', 'kicked'].includes(member?.status)
       || (member?.status === 'restricted' && member.is_member === false);
+  }
+
+  function memberStatusDetail(member) {
+    if (!member?.status) return 'unknown';
+    return member.status === 'restricted' ? `restricted(is_member=${member.is_member})` : String(member.status);
   }
 
   function persist() {
@@ -80,6 +88,37 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
     if (!record || record.retryAt > now()) return;
     if (exits.has(key)) return exits.get(key);
     const work = (async () => {
+      // Before retrying a previously failed OWNER_ABSENT exit, re-verify that
+      // the owner is still absent so a transient issue cannot evict the bot later.
+      if (record.retryAt > 0 && record.reason === 'OWNER_ABSENT'
+        && typeof bot.getChatMember === 'function'
+        && Number.isSafeInteger(ownerId) && ownerId > 0) {
+        try {
+          const fresh = await withTimeout(bot.getChatMember(Number(chatId), ownerId), timeoutMs, 'getChatMember retry');
+          if (pending[key] !== record) return;
+          if (isMember(fresh)) {
+            delete pending[key];
+            blocked.delete(key);
+            if (cacheTtlMs > 0) verifiedUntil.set(key, now() + cacheTtlMs);
+            persist();
+            logger.log(`[GROUP ACCESS] EXIT_CANCELLED_OWNER_PRESENT chat=${key}`);
+            return;
+          }
+          if (!isAbsent(fresh)) {
+            record.retryAt = now() + 30000;
+            persist();
+            logger.error(`[GROUP ACCESS] LEAVE_RETRY chat=${key} reason=OWNER_RECHECK_INCONCLUSIVE retryAt=${record.retryAt}`);
+            return;
+          }
+        } catch (error) {
+          if (pending[key] !== record) return;
+          const retryAfter = Number(error?.response?.body?.parameters?.retry_after) || 0;
+          record.retryAt = now() + Math.max(30000, retryAfter * 1000);
+          persist();
+          logger.error(`[GROUP ACCESS] LEAVE_RETRY chat=${key} reason=OWNER_RECHECK_FAILED retryAt=${record.retryAt}`);
+          return;
+        }
+      }
       try {
         const result = await withTimeout(bot.leaveChat(Number(chatId)), timeoutMs, 'leaveChat');
         if (result !== true) throw new Error('LEAVE_UNCONFIRMED');
@@ -118,13 +157,14 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
     await deliverNotice(key);
   }
 
-  async function deny(chatId, reason) {
+  async function deny(chatId, reason, detail = '') {
     const key = String(chatId);
+    verifiedUntil.delete(key);
     blocked.add(key);
     if (!pending[key]) {
       pending[key] = { retryAt: 0, name: chatName(chatId), reason };
       persist();
-      logger.error(`[GROUP ACCESS] BLOCKED chat=${key} reason=${reason}`);
+      logger.error(`[GROUP ACCESS] BLOCKED chat=${key} reason=${reason}${detail ? ` status=${detail}` : ''}`);
     }
     await leave(chatId);
     return false;
@@ -134,6 +174,7 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
     if (Number(chatId) >= 0) return true;
     const key = String(chatId);
     if (blocked.has(key)) return false;
+    if (cacheTtlMs > 0 && (verifiedUntil.get(key) || 0) > now()) return true;
     if (checks.has(key)) return checks.get(key);
     const epoch = epochs.get(key);
     const work = (async () => {
@@ -146,8 +187,30 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
         return unknownOwner(key, error);
       }
       if (blocked.has(key) || epochs.get(key) !== epoch) return false;
-      if (isMember(member)) return true;
-      if (isAbsent(member)) return deny(chatId, 'OWNER_ABSENT');
+      if (isMember(member)) {
+        if (cacheTtlMs > 0) verifiedUntil.set(key, now() + cacheTtlMs);
+        return true;
+      }
+      if (isAbsent(member)) {
+        verifiedUntil.delete(key);
+        if (recheckDelayMs > 0) await sleep(recheckDelayMs);
+        if (blocked.has(key) || epochs.get(key) !== epoch) return false;
+        let confirmed;
+        try {
+          confirmed = await withTimeout(bot.getChatMember(Number(chatId), ownerId), timeoutMs, 'getChatMember recheck');
+        } catch (error) {
+          if (epochs.get(key) !== epoch) return false;
+          return unknownOwner(key, error);
+        }
+        if (blocked.has(key) || epochs.get(key) !== epoch) return false;
+        if (isMember(confirmed)) {
+          if (cacheTtlMs > 0) verifiedUntil.set(key, now() + cacheTtlMs);
+          logger.log(`[GROUP ACCESS] RECHECK_RECOVERED chat=${key}`);
+          return true;
+        }
+        if (isAbsent(confirmed)) return deny(chatId, 'OWNER_ABSENT', memberStatusDetail(confirmed));
+        return unknownOwner(key);
+      }
       return unknownOwner(key);
     })();
     checks.set(key, work);
@@ -162,6 +225,7 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
     // A new membership event supersedes outstanding checks from the previous stay.
     epochs.set(key, (epochs.get(key) || 0) + 1);
     checks.delete(key);
+    verifiedUntil.delete(key);
     if (!isMember(update.new_chat_member)) {
       blocked.add(key);
       if (pending[key]) confirmedExit(key, pending[key], 'already_out');
@@ -177,6 +241,7 @@ function createGroupAccess(bot, ownerId, { pending = {}, notices = {}, departed 
       blocked.delete(key);
       delete pending[key];
       delete departed[key];
+      delete notices[key];
       persist();
     }
     await check(chatId);

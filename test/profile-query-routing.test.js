@@ -4,6 +4,8 @@ const test = require('node:test');
 const {
   isExplicitTelegramIdentity,
   shouldHandleProfileQuery,
+  opinionCandidates,
+  opinionPairs,
 } = require('../src/utils/profile-query');
 
 test('explicit Telegram identities keep the profile command behavior', () => {
@@ -27,4 +29,16 @@ test('ordinary “расскажи про” topics continue to the AI', () => {
 
 test('a real participant found in this chat is still handled as a profile', () => {
   assert.equal(shouldHandleProfileQuery('Виталий', { userId: '304648510' }), true);
+});
+
+test('opinion archaeology only links ordered existing sources from eligible memory', () => {
+  const candidates = opinionCandidates({
+    factEvidence: [
+      { messageId: '20', quote: 'Docker здесь лишний.', publicGroup: true },
+      { messageId: '21', quote: 'Теперь Docker помогает.', publicGroup: true },
+      { messageId: '22', quote: 'Docker, запись из другой области памяти.' },
+    ],
+  }, 'Docker');
+  const pairs = opinionPairs(candidates, [[20, 22], [21, 20], [20, 21], [20, 21]]);
+  assert.deepEqual(pairs.map(pair => pair.map(entry => entry.messageId)), [[20, 21]]);
 });

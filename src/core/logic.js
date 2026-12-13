@@ -1,4 +1,5 @@
 const { buildHelp } = require('../utils/help');
+const { parseFeeding } = require('../utils/feeding');
 const storage = require('../services/storage');
 const ai = require('../services/ai');
 const config = require('../config');
@@ -8,11 +9,14 @@ const { createPublication } = require('../services/publication');
 const { exec } = require('child_process');
 const { sendRich, escapeHtml, normalizeMd, formatVoiceMessage, quoteFallback } = require('../utils/rich');
 const { isForgetMeRequest } = require('../utils/privacy');
-const { shouldHandleProfileQuery } = require('../utils/profile-query');
+const {
+  shouldHandleProfileQuery, parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence,
+  renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, renderExperts,
+} = require('../utils/profile-query');
 const { resolveAddressedCommand } = require('../utils/commands');
 const { PendingReminders, reminderConfirmation } = require('../utils/reminders');
 const pendingReminders = new PendingReminders();
-const { ConversationFollowups } = require('../utils/conversation-followups');
+const { ConversationFollowups, sceneInput, startupInput, universeInput } = require('../utils/conversation-followups');
 const conversationFollowups = new ConversationFollowups();
 const { shouldAutoTldr, validTldr, AutoTldrJobs } = require('../utils/auto-tldr');
 const autoTldrJobs = new AutoTldrJobs();
@@ -25,6 +29,9 @@ const {
   isTextDocument,
 } = require('../services/documents');
 const chatHistory = {};
+const nicknameRequests = new Map();
+const NICKNAME_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+const SOCIAL_COMMAND = /^\s*сыч[\s,]+(оспорь|рассуди\s+нас|(?:дай|придумай)(?:\s+(?:мне|ему|ей))?\s+прозвище|мо[её]\s+прозвище|смени\s+мо[её]\s+прозвище|убери\s+мо[её]\s+прозвище)[.?!\s]*$/i;
 const analysisBuffers = {};
 const chatAnalysisBuffers = {}; // Буфер для анализа профиля чата
 const activeProfileDrains = new Set();
@@ -118,6 +125,58 @@ function addToHistory(chatId, sender, text, userId = null, relatedUserId = null)
     chatHistory[chatId].shift();
   }
   return entry; // возвращаем запись, чтобы её можно было дообогатить (напр. описанием картинки)
+}
+
+function quotedSocialMessage(msg, threadId) {
+  const reply = msg.reply_to_message;
+  const text = (reply?.text || reply?.caption || '').trim();
+  if (!text || !reply.from?.id || reply.from.is_bot || reply.sender_chat || reply.business_connection_id
+    || (reply.chat?.id != null && reply.chat.id !== msg.chat.id)
+    || (reply.message_thread_id != null && reply.message_thread_id !== threadId)) return null;
+  return {
+    role: reply.from.first_name || 'Участник',
+    text,
+    userId: String(reply.from.id),
+    messageId: reply.message_id,
+    replyToId: reply.reply_to_message?.message_id,
+    forwarded: Boolean(reply.forward_origin || reply.forward_from || reply.forward_from_chat || reply.forward_sender_name),
+  };
+}
+
+function discussionFrom(anchor, history) {
+  const knownAnchor = history.find(entry => entry.messageId === anchor.messageId);
+  const messages = new Map(history.map(entry => [entry.messageId, entry]));
+  messages.set(anchor.messageId, { ...anchor, replyToId: knownAnchor?.replyToId ?? anchor.replyToId });
+  const connected = new Set([anchor.messageId]);
+  // Walk explicit Telegram reply links in both directions within this topic.
+  for (let size = 0; size !== connected.size;) {
+    size = connected.size;
+    for (const [id, entry] of messages) {
+      if (connected.has(entry.replyToId)) connected.add(id);
+      if (connected.has(id) && messages.has(entry.replyToId)) connected.add(entry.replyToId);
+    }
+  }
+  const related = [...connected].map(id => messages.get(id)).sort((a, b) => a.messageId - b.messageId);
+  const recent = related.slice(-10);
+  if (!recent.some(entry => entry.messageId === anchor.messageId)) recent[0] = messages.get(anchor.messageId);
+  return recent;
+}
+
+function startupItems(items, cue) {
+  const result = [...items];
+  for (const part of cue.split(/[,;\n]+/u)) {
+    const item = part.trim().slice(0, 70);
+    if (item && !result.some(saved => saved.toLowerCase() === item.toLowerCase())) result.push(item);
+    if (result.length === 3) break;
+  }
+  return result;
+}
+
+function reserveStartupPitch([signal, timer, token]) {
+  return 'Запасной питч — «Совещание по подписке». Офисы платят нам за короткие встречи. '
+    + `Первый предмет («${signal}») служит сигналом начала, второй («${timer}») поднимают, когда время вышло, `
+    + `а третий («${token}») передают тому, кто отвечает за решение. `
+    + 'Берём плату за каждую встречу, которая закончилась вовремя. Инвесторы, вопросы?';
 }
 
 function forgetUserFromRuntime(userId) {
@@ -246,11 +305,14 @@ async function processBuffer(chatId, flush = false, bot = null) {
           const updates = await ai.analyzeBatch(messages, storage.getProfilesForUsers(chatId, userIds), storage.getChatProfile(chatId));
           if (updates == null) throw new Error('Batch unavailable');
           if (messages.some(message => message.reputationEligible)) await bot?.requireGroupAccess?.(chatId);
+          const byId = new Map(messages.map(message => [Number(message.messageId), message]));
           const facts = Object.fromEntries(Object.entries(updates)
             .filter(([userId, update]) => isCurrent(userId) && Array.isArray(update?.factEvidence))
-            .map(([userId, update]) => [userId, { factEvidence: update.factEvidence }]));
+            .map(([userId, update]) => [userId, { factEvidence: update.factEvidence.map(entry => {
+              const source = byId.get(Number(entry.messageId));
+              return { ...entry, publicGroup: source?.publicGroup === true && String(source.userId) === userId && !source.isForwarded };
+            }) }]));
           if (Object.keys(facts).length) await storage.bulkUpdateProfiles(chatId, facts, { isCurrent });
-          const byId = new Map(messages.map(message => [Number(message.messageId), message]));
           const events = Object.entries(updates).flatMap(([userId, update]) =>
               (Array.isArray(update?.relationshipEvents) ? update.relationshipEvents : []).map(event => ({ userId, event })));
           events.sort((a, b) => a.event.messageId - b.event.messageId);
@@ -259,7 +321,8 @@ async function processBuffer(chatId, flush = false, bot = null) {
               if (!source || String(source.userId) !== userId || source.isForwarded || !source.reputationEligible) continue;
               const eventCurrent = () => isCurrent(userId) && !storage.isTopicMuted(chatId, source.threadId || null)
                 && [...dependencies.get(source.scope || 'chat')].every(contextCurrent);
-              if (eventCurrent()) await storage.bulkUpdateProfiles(chatId, { [userId]: { relationshipEvent: event } }, { isCurrent: eventCurrent });
+              const relationshipEvent = source.publicGroup ? { ...event, publicGroup: true, date: source.date } : event;
+              if (eventCurrent()) await storage.bulkUpdateProfiles(chatId, { [userId]: { relationshipEvent } }, { isCurrent: eventCurrent });
           }
         } catch (error) {
           if (error?.code !== 'GROUP_ACCESS_DENIED') {
@@ -408,11 +471,17 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     const replyUserId = msg.reply_to_message?.from?.id;
     const isReplyToBot = replyUserId && String(replyUserId) === String(config.botId);
     const ownQuestionFollowup = conversationFollowups.get(msg, threadId);
-    const sourceFollowup = ownQuestionFollowup || (isReplyToBot ? conversationFollowups.getSource(msg, threadId) : null)
+    const repliedFollowup = isReplyToBot ? conversationFollowups.getSource(msg, threadId) : null;
+    const sceneEnabled = !directChat && !isBusinessMessage && !msg.from.is_bot
+        && !msg.sender_chat && ['group', 'supergroup'].includes(msg.chat.type);
+    const sceneParent = sceneEnabled && repliedFollowup?.scene ? repliedFollowup : null;
+    const sourceFollowup = ownQuestionFollowup || (repliedFollowup?.scene ? null : repliedFollowup)
         || conversationFollowups.getRecentSource(msg, threadId);
     let hasTriggerWord = config.triggerRegex.test(cleanText);
     let isDirectlyCalled = directChat || hasTriggerWord || isReplyToBot || Boolean(ownQuestionFollowup);
-    const followupToken = conversationFollowups.begin(msg, threadId, { botId: config.botId, inherited: sourceFollowup });
+    const followupToken = conversationFollowups.begin(msg, threadId, {
+        botId: config.botId, inherited: sourceFollowup, sceneParent,
+    });
     const isStaleProfileReply = () => profileDeletionPending(userId)
         || memoryRevision(userId) !== userMemoryRevision || chatMemoryRevision(chatId) !== userChatMemoryRevision || Boolean(followupToken?.cancelled);
 
@@ -596,7 +665,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   if (msg.chat.type === 'private' && !isBusinessMessage) {
     if (userId !== config.adminId && !directChat) return;
   } else {
-    storage.trackUser(chatId, msg.from);
+    const active = sceneEnabled && !command && !isSilenced() && !msg.forward_origin && !msg.forward_from
+      && !msg.forward_from_chat && !msg.forward_sender_name;
+    storage.trackUser(chatId, msg.from, { threadId,
+      ...(active ? { activityId: msg.message_id, activityTopic: msg.is_topic_message ? threadId : null } : {}) });
   }
 
   const forgetMeRequested = command === '/forget_me'
@@ -621,6 +693,394 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       }, replyOpts(msg, threadId));
   }
 
+  const feeding = sceneEnabled && parseFeeding(text);
+  if (feeding) {
+    const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
+    if (!current() || msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) return;
+    const result = storage.playFeeding(chatId, userId, msg.message_id, feeding);
+    if (result.duplicate) return;
+    return await sendRich(bot, chatId, { html: result.html },
+      { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend: current });
+  }
+
+  const memoryCommand = sceneEnabled ? parseMemoryCommand?.(text) : null;
+  if (memoryCommand) {
+    const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
+    if (!current() || msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) return;
+    const say = (html, shouldSend = current) => sendRich(bot, chatId, { html },
+      { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend });
+    const { action } = memoryCommand;
+    if (action === 'save' || action === 'update') {
+      if (!memoryCommand.text || memoryCommand.text.length > MAX_NOTE_LENGTH) {
+        return say(`<p>Запись должна содержать от 1 до ${MAX_NOTE_LENGTH} символов.</p>`);
+      }
+      const saved = storage.rememberParticipantNote(chatId, userId, {
+        messageId: msg.message_id, kind: memoryCommand.kind, text: memoryCommand.text, date: msg.date || Date.now(),
+      }, memoryCommand.previousId);
+      if (saved) return say(`<p>Запомнил. Запись #${msg.message_id} появится в твоём паспорте.</p>`);
+      return say('<p>Не нашёл действующей записи с таким номером в твоей памяти этого чата.</p>');
+    }
+    if (action === 'remove') {
+      const removed = storage.forgetParticipantEntry(chatId, userId, memoryCommand.messageId);
+      if (removed === 'backup-failed') return say('<p>Убрал запись из текущей памяти. Очистка резервных копий прервалась, команду можно повторить.</p>');
+      return say(removed ? '<p>Убрал запись из памяти этого чата.</p>' : '<p>Такой записи в твоей памяти этого чата нет.</p>');
+    }
+    if (action === 'nominate') {
+      const source = quotedSocialMessage(msg, threadId);
+      if (!source || source.forwarded || !Number.isSafeInteger(source.messageId) || source.messageId <= 0) {
+        return say('<p>Ответь этой командой на исходную реплику участника в этой теме.</p>');
+      }
+      if (memoryCommand.kind === 'помощь' && source.userId === String(userId)) {
+        return say('<p>Свой навык можно добавить командой «Сыч, запомни навык: Docker». Полезный ответ отмечает другой участник.</p>');
+      }
+      const authorCurrent = () => current() && !profileDeletionPending(source.userId)
+        && memoryRevision(source.userId) === repliedAuthorRevision && !storage.isBanned(source.userId, chatId);
+      if (!authorCurrent()) return;
+      const saved = storage.rememberParticipantNote(chatId, source.userId, {
+        messageId: msg.message_id, sourceMessageId: source.messageId, date: msg.reply_to_message.date,
+        kind: memoryCommand.kind, topic: memoryCommand.topic, text: source.text.slice(0, MAX_NOTE_LENGTH),
+      });
+      if (saved === 'duplicate-source') return say('<p>Эта реплика уже отмечена.</p>', authorCurrent);
+      if (!saved) return say('<p>Эту запись сейчас сохранить нельзя.</p>', authorCurrent);
+      return say(memoryCommand.kind === 'легенда' ? '<p>Добавил реплику в легенды автора.</p>'
+        : '<p>У автора появился отмеченный ответ по этой теме.</p>', authorCurrent);
+    }
+    if (action === 'experts') {
+      const eligible = id => !profileDeletionPending(id) && !storage.isBanned(id, chatId);
+      const results = storage.findChatExperts(chatId, memoryCommand.topic, eligible);
+      const revisions = new Map(results.map(({ userId }) => [userId, memoryRevision(userId)]));
+      const canSend = () => current() && results.every(result => eligible(result.userId)
+        && memoryRevision(result.userId) === revisions.get(result.userId)
+        && storage.getProfile(chatId, result.userId).forgottenMemoryIds === result.forgotten);
+      return say(renderExperts(results, memoryCommand.topic, msg.chat, escapeHtml), canSend);
+    }
+
+    const replied = msg.reply_to_message;
+    const replyTarget = memoryCommand.byReply && replied && !replied.from?.is_bot && !replied.sender_chat
+      && !replied.business_connection_id && (replied.chat?.id == null || replied.chat.id === chatId)
+      ? replied.from?.id : null;
+    const query = memoryCommand.target || (replyTarget ? String(replyTarget) : null);
+    const ownRequest = !query || query === String(userId)
+      || (msg.from.username && query.toLowerCase() === '@' + msg.from.username.toLowerCase());
+    const target = ownRequest ? { userId, username: msg.from.username ? '@' + msg.from.username : msg.from.first_name }
+      : storage.findProfileByQuery(chatId, query);
+    if (!target || (!ownRequest && query.startsWith('@') && target.username?.toLowerCase() !== query.toLowerCase())
+        || (!ownRequest && storage.isBanned(target.userId, chatId))) {
+      return say('<p>Не нашёл этого участника в памяти чата.</p>');
+    }
+    const revision = memoryRevision(target.userId);
+    const stillCurrent = () => current() && !profileDeletionPending(target.userId)
+      && memoryRevision(target.userId) === revision && (ownRequest || !storage.isBanned(target.userId, chatId));
+    if (!stillCurrent()) return;
+    const passport = storage.getParticipantPassport(chatId, target.userId, target.username);
+    const forgotten = passport.profile.forgottenMemoryIds;
+    const canSend = () => stillCurrent() && passport.profile.forgottenMemoryIds === forgotten;
+    if (action === 'opinions') {
+      const candidates = opinionCandidates(passport.profile, memoryCommand.topic);
+      let pairs = opinionPairs(candidates);
+      if (!pairs.length && candidates.length > 1) {
+        startTyping();
+        pairs = opinionPairs(candidates, await ai.findOpinionChanges(candidates));
+      }
+      if (canSend()) return say(renderOpinions(candidates, pairs, msg.chat, escapeHtml), canSend);
+      return;
+    }
+    if (action === 'genre') {
+      const notes = participantNotes(passport.profile).filter(entry => !entry.superseded).slice(-8)
+        .map(({ kind, text }) => ({ kind, text }));
+      const quotes = publicEvidence(passport.profile).slice(-8).map(entry => entry.text);
+      if (!notes.length && !quotes.length) return say('<p>Для такого досье пока мало записей и сохранённых реплик.</p>', canSend);
+      startTyping();
+      const answer = await ai.generateDossierGenre(memoryCommand.genre, { notes, quotes, nickname: passport.nickname });
+      if (!canSend()) return;
+      const heading = escapeHtml(memoryCommand.genre);
+      return say(answer ? `<h3>🦉 ${heading}</h3><p>${escapeHtml(answer).replace(/\r?\n/g, '<br/>')}</p>`
+        : '<p>Сейчас не получилось написать досье. Попробуй чуть позже.</p>', canSend);
+    }
+    const report = renderParticipantReport(action, passport, msg.chat, escapeHtml);
+    if (report) return say(report, canSend);
+    const html = formatMemory(passport, msg.chat, {
+      page: memoryCommand.page, own: String(target.userId) === String(userId), escapeHtml,
+    });
+    return say(html, canSend);
+  }
+
+  const socialCommand = sceneEnabled ? text.match(SOCIAL_COMMAND)?.[1].toLowerCase()
+    .replace(/ё/g, 'е').replace(/\s+/g, ' ') : null;
+  if (socialCommand) {
+    const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
+    if (!current()) return;
+    const reply = quotedSocialMessage(msg, threadId);
+    const history = (chatHistory[historyKey] || []).filter(entry => entry.messageId
+      && entry.socialScope === profileScope && entry.text?.trim() && !profileDeletionPending(entry.userId)
+      && !storage.isBanned(entry.userId, chatId));
+    const delivery = { ...replyOpts(msg, threadId), strictDelivery: true };
+    const say = (message, shouldSend = current, markdown = false) => sendRich(bot, chatId,
+      markdown ? { markdown: message } : { html: '<p>' + escapeHtml(message) + '</p>' },
+      { ...delivery, shouldSend }).catch(() => null);
+
+    if (socialCommand.endsWith('прозвище')) {
+      const byReply = /^(?:дай|придумай)(?: (?:ему|ей))? прозвище$/.test(socialCommand);
+      const hint = 'Подойдёт реплика с шуткой, увлечением или конкретным поступком. Например, «Я починил сервер скрепкой».';
+      if (byReply && (!reply || reply.forwarded)) {
+        return say('Ответь «Сыч, дай прозвище» на текст или подпись участника. ' + hint);
+      }
+      const targetId = byReply ? reply.userId : String(userId);
+      const targetCurrent = () => current() && (!byReply || (!profileDeletionPending(targetId)
+        && memoryRevision(targetId) === repliedAuthorRevision && !storage.isBanned(targetId, chatId)));
+      if (!targetCurrent()) return;
+      const requestKey = JSON.stringify([chatId, targetId]);
+      const saved = storage.getNickname(chatId, targetId);
+      const previous = saved?.name || '';
+      if (socialCommand === 'убери мое прозвище') {
+        nicknameRequests.delete(requestKey);
+        if (saved) storage.setNickname(chatId, targetId, null);
+        return say(previous ? 'Убрал твоё прозвище в этом чате.' : 'У тебя пока нет прозвища.');
+      }
+      const show = () => say(previous ? 'Твоё прозвище здесь — ' + previous + '.'
+        : 'Пока прозвища нет. Напиши «Сыч, придумай мне прозвище».');
+      const isLookup = socialCommand === 'мое прозвище';
+      if (isLookup && (!saved || Date.now() - saved.updatedAt < NICKNAME_REFRESH_MS)) return show();
+      if (saved && /^(?:дай|придумай) мне прозвище$/.test(socialCommand)) return show();
+      if (nicknameRequests.has(requestKey)) return;
+      const eligible = entry => entry.userId === String(userId) && !entry.forwarded
+        && (!isLookup || entry.messageId > saved.sourceMessageId);
+      const proof = byReply || (reply && eligible(reply)) ? reply
+        : history.findLast(entry => eligible(entry) && entry.text.trim().length >= 12);
+      if (!proof) return isLookup ? show() : say('Ответь этой командой на свою реплику. ' + hint);
+      const request = {};
+      nicknameRequests.set(requestKey, request);
+      const stillCurrent = () => targetCurrent() && nicknameRequests.get(requestKey) === request;
+      startTyping();
+      try {
+        const nickname = await ai.generateNickname(proof.text.slice(0, 1000), previous);
+        if (!stillCurrent()) return;
+        if (!nickname || nickname.toLowerCase() === previous.toLowerCase()) {
+          return await (isLookup ? show()
+            : say('По этой реплике прозвище не получилось. ' + hint, stillCurrent));
+        }
+        storage.setNickname(chatId, targetId, { name: nickname, sourceMessageId: proof.messageId, updatedAt: Date.now() });
+        return await say(byReply && targetId !== String(userId)
+          ? 'Новое прозвище для ' + reply.role + ' — ' + nickname + '.'
+          : 'В этом чате ты теперь ' + nickname + '.', stillCurrent);
+      } catch {
+        if (stillCurrent()) return isLookup ? await show()
+          : await say('Сейчас не получилось придумать прозвище. Попробуй позже.', stillCurrent);
+      } finally {
+        if (nicknameRequests.get(requestKey) === request) nicknameRequests.delete(requestKey);
+      }
+    }
+
+    const judge = socialCommand === 'рассуди нас';
+    const anchorCurrent = () => current() && (!repliedAuthorId || (!profileDeletionPending(repliedAuthorId)
+      && memoryRevision(repliedAuthorId) === repliedAuthorRevision && !storage.isBanned(repliedAuthorId, chatId)));
+    if (!reply) return say(judge ? 'Ответь «Сыч, рассуди нас» на реплику из спора.'
+      : 'Ответь «Сыч, оспорь» на тезис, который стоит проверить.');
+    if (!anchorCurrent()) return;
+    const material = judge ? discussionFrom(reply, history) : [reply];
+    if (judge && new Set(material.map(entry => entry.userId)).size < 2) {
+      return say('В связанных реплаях вижу одну позицию. Ответь на реплику из ветки, где высказались обе стороны.', anchorCurrent);
+    }
+    const revisions = new Map(material.map(entry => [entry.userId, memoryRevision(entry.userId)]));
+    const stillCurrent = () => anchorCurrent() && [...revisions].every(([id, revision]) =>
+      !profileDeletionPending(id) && memoryRevision(id) === revision && !storage.isBanned(id, chatId));
+    const participants = [...revisions.keys()];
+    const argument = material.map(entry => ({
+      участник: participants.indexOf(entry.userId) + 1, имя: entry.role.slice(0, 80), реплика: entry.text.slice(0, judge ? 650 : 3000),
+    }));
+    const request = judge
+      ? 'Разбери спор. Кратко изложи позиции обеих сторон и скажи, какой довод сильнее и почему. '
+        + 'Отдели факты от предпочтений. Если данных мало, назови, какие сведения могут изменить вывод.'
+      : 'Сформулируй сильнейший добросовестный контраргумент к тезису и объясни, когда он применим. '
+        + 'Если тезис разумен, признай его сильные стороны.';
+    startTyping();
+    try {
+      const answer = await ai.getResponse([], {
+        sender: 'Участник чата',
+        text: request + ' Если вывод зависит от внешних фактов, найди и проверь источники. Обсуждай аргументы участников.',
+        replyText: JSON.stringify(argument),
+      }, null, undefined, '', null, false, null, '', { maxOutputTokens: 1400 });
+      if (stillCurrent()) return answer
+        ? await say(normalizeMd(answer), stillCurrent, true)
+        : await say('Сейчас не получилось разобрать аргументы. Попробуй чуть позже.', stillCurrent);
+    } catch {
+      if (stillCurrent()) return say('Сейчас не получилось разобрать аргументы. Попробуй чуть позже.', stillCurrent);
+    }
+    return;
+  }
+
+  const sceneCue = sceneEnabled ? sceneInput(text, sceneParent) : null;
+  const startup = sceneEnabled ? startupInput(text, sceneParent) : null;
+  const universe = sceneEnabled ? universeInput(text, sceneParent) : null;
+  if (sceneCue !== null || startup || universe) {
+    const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId)
+      && (!repliedAuthorId || (!profileDeletionPending(repliedAuthorId)
+        && memoryRevision(repliedAuthorId) === repliedAuthorRevision));
+    if (!current() || !conversationFollowups.startScene(followupToken)) return;
+    const delivery = { ...replyOpts(msg, threadId), strictDelivery: true };
+    const say = async (html, shouldSend = current) => {
+      try {
+        return await sendRich(bot, chatId, { html }, { ...delivery, shouldSend });
+      } catch {
+        return null;
+      }
+    };
+    if (universe) {
+      const { cue, starts } = universe;
+      const parent = starts ? null : sceneParent.scene;
+      if (!cue) {
+        await say(parent ? '<p>Напиши, какой ход выбираете, или предложи свой.</p>'
+          : '<p>Задай завязку. Например: «Сыч, а если бы мы открыли трактир на Марсе?»</p>');
+        return;
+      }
+      if (parent?.advancing || parent?.advanced) return;
+
+      const player = String(msg.from.first_name || 'Участник').slice(0, 80);
+      const cast = new Map([[String(userId), { name: player, publicCues: [] }]]);
+      if (!parent) {
+        for (const entry of (chatHistory[historyKey] || []).slice().reverse()) {
+          if (!entry.userId || entry.socialScope !== profileScope || entry.forwarded
+              || !entry.text?.trim() || profileDeletionPending(entry.userId)
+              || storage.isBanned(entry.userId, chatId)) continue;
+          if (!cast.has(entry.userId) && cast.size < 5) {
+            cast.set(entry.userId, { name: entry.role.slice(0, 80), publicCues: [] });
+          }
+          const participant = cast.get(entry.userId);
+          if (participant && participant.publicCues.length < 2) participant.publicCues.push(entry.text.slice(0, 240));
+        }
+        followupToken.sourceUserIds = [...new Set([...followupToken.sourceUserIds, ...cast.keys()])];
+      }
+      const stillCurrent = () => current() && [...cast.keys()].every(id =>
+        id === String(userId) || !storage.isBanned(id, chatId));
+      const premise = parent?.premise || cue;
+      const move = parent ? { player, text: cue } : null;
+      const recentTurns = parent?.recentTurns || [];
+      if (parent) parent.advancing = true;
+      try {
+        startTyping();
+        const answer = await ai.generateUniverse({
+          premise, opening: parent?.opening || '', recentTurns, move,
+          cast: parent ? [] : [...cast.values()],
+        });
+        if (!stillCurrent()) return;
+        if (!answer) {
+          await say('<p>Ход сорвался. Попробуй отправить его ещё раз.</p>', stillCurrent);
+          return;
+        }
+        const html = '<p>' + escapeHtml(answer).replace(/\r?\n/g, '<br/>') + '</p>'
+          + (parent ? '' : '<p><i>Обсудите варианты и ответьте на этот ход. Можно предложить свой.</i></p>');
+        const sent = await say(html, stillCurrent);
+        if (sent?.ok !== false && stillCurrent()) {
+          followupToken.scene = {
+            kind: 'universe', premise, opening: parent?.opening || answer,
+            recentTurns: parent ? [...recentTurns, { move, sych: answer }].slice(-5) : [],
+          };
+          if (conversationFollowups.confirm(followupToken, sent?.messageId) && parent) parent.advanced = true;
+        }
+      } finally {
+        if (parent) parent.advancing = false;
+      }
+      return;
+    }
+
+    if (startup) {
+      const { cue, starts } = startup;
+      const parent = starts ? null : sceneParent.scene;
+      const pitch = parent?.pitch || '';
+      const collecting = Boolean(parent && !pitch);
+      if (collecting && (parent.collecting || parent.closed)) return;
+      if (collecting) parent.collecting = true;
+      try {
+        const items = pitch ? parent.items : startupItems(parent?.items || [], cue);
+        const turns = parent?.turns || [];
+        let next = { kind: 'startup', items, pitch, turns };
+        let html;
+        if (items.length < 3) {
+          if (collecting && items.length === parent.items.length) {
+            await say('<p>Назови ещё один предмет, которого пока нет в списке.</p>');
+            return;
+          }
+          const progress = items.length ? '<p>Есть: ' + escapeHtml(items.join(', ')) + '.</p>' : '';
+          html = '<p><b>Абсурдный стартап</b></p>' + progress
+            + '<p>Нужно ещё ' + (3 - items.length)
+            + '. Любой участник может прислать предметы реплаем на это сообщение. Несколько предметов разделяй запятыми.</p>';
+        } else {
+          if (pitch && !cue) {
+            await say('<p>Пришли вопрос или возражение к питчу текстом или голосом.</p>');
+            return;
+          }
+          startTyping();
+          const generated = await ai.generateStartup({ items, pitch, turns, cue: pitch ? cue : '' });
+          if (!current()) return;
+          const answer = generated || (!pitch ? reserveStartupPitch(items) : '');
+          if (!answer) {
+            await say('<p>Сыч взял паузу. Повтори вопрос реплаем на питч или на предыдущий ответ.</p>');
+            return;
+          }
+          next = { ...next, pitch: pitch || answer,
+            turns: pitch ? [...turns, { cue, sych: answer }].slice(-5) : turns };
+          html = '<p>' + escapeHtml(answer).replace(/\r?\n/g, '<br/>') + '</p>'
+            + (pitch ? '' : '<p><i>Инвесторы, задавайте вопросы реплаем на питч. Сыч будет защищать проект.</i></p>');
+        }
+        const sent = await say(html);
+        if (sent?.ok !== false && current()) {
+          followupToken.scene = next;
+          if (conversationFollowups.confirm(followupToken, sent?.messageId) && collecting) parent.closed = true;
+        }
+      } finally {
+        if (collecting) parent.collecting = false;
+      }
+      return;
+    }
+
+    const replied = msg.reply_to_message;
+    const localReply = replied && !replied.business_connection_id
+      && (replied.chat?.id == null || replied.chat.id === chatId)
+      && (replied.message_thread_id == null || replied.message_thread_id === threadId);
+    const parent = sceneParent?.scene.kind ? null : sceneParent?.scene;
+    const source = !parent && localReply ? String(replied.text || replied.caption || '').trim().slice(0, 3000) : '';
+    const photoId = msg.photo?.at(-1)?.file_id
+      || (!parent && localReply ? replied.photo?.at(-1)?.file_id : undefined);
+    if (!parent && !sceneCue && !source && !photoId) {
+      await say('<p>Дай завязку или ответь «Сыч, продолжи сцену» на реплику или фото.</p>');
+      return;
+    }
+
+    startTyping();
+    let photo = null;
+    if (photoId) {
+      try {
+        const link = await bot.getFileLink(photoId);
+        const response = await axios.get(link, {
+          responseType: 'arraybuffer', timeout: 10000, maxContentLength: 10 * 1024 * 1024,
+        });
+        photo = Buffer.from(response.data);
+        if (!photo.length) throw new Error('Empty scene photo');
+      } catch {
+        if (current()) await say('<p>Не удалось загрузить фото для сцены. Попробуй прислать его ещё раз.</p>');
+        return;
+      }
+    }
+    if (!current()) return;
+    const opening = parent?.opening || { source, cue: sceneCue };
+    const previousTurns = parent?.turns || [];
+    const answer = await ai.generateScene({ opening, turns: previousTurns, cue: parent ? sceneCue : '' }, photo);
+    if (!current()) return;
+    if (!answer) {
+      await say('<p>Сейчас не получилось сыграть ход. Попробуй ещё раз.</p>');
+      return;
+    }
+    const sent = await say('<p>' + escapeHtml(answer).replace(/\r?\n/g, '<br/>') + '</p>'
+      + (parent ? '' : '<p><i>Любой участник может продолжить сцену реплаем на этот ход.</i></p>'));
+    if (sent?.ok !== false && current()) {
+      followupToken.scene = {
+        opening, turns: [...previousTurns, { ...(parent && sceneCue ? { cue: sceneCue } : {}), sych: answer }].slice(-5),
+      };
+      conversationFollowups.confirm(followupToken, sent?.messageId);
+    }
+    return;
+  }
+
   // === НАБЛЮДАТЕЛЬ ===
   if (isStaleProfileReply()) return;
   if (!analysisBuffers[chatId]) analysisBuffers[chatId] = [];
@@ -640,6 +1100,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         && !analysisBuffers[chatId].some(entry => entry.messageId === msg.message_id)) analysisBuffers[chatId].push({ userId, name: displayName, text: text.slice(0, 8000),
         messageId: msg.message_id, date: msg.date,
         scope: profileScope, threadId, replyTo,
+        publicGroup: sceneEnabled,
         reputationEligible: ['group', 'supergroup'].includes(msg.chat.type),
         isForwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) });
       scheduleProfileFlush(chatId, bot);
@@ -766,6 +1227,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
   if (isStaleProfileReply()) return;
   const currentMsgEntry = addToHistory(historyKey, senderName, text, userId);
+  if (sceneEnabled && !command) Object.assign(currentMsgEntry, {
+    messageId: msg.message_id, replyToId: msg.reply_to_message?.message_id, socialScope: profileScope,
+    forwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name),
+  });
 
   // === СТАТИСТИКА ===
   if (!directChat && (cleanText === 'сыч стата' || cleanText === 'сыч статистика')) {
@@ -862,7 +1327,28 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
               }
           }
       }
+  }
 
+  if (!directChat && msg.chat.type !== 'private') {
+      const isChatAnalysisRequest = command === '/analysis' || command === '/chat_analysis'
+        || (isDirectlyCalled && /(?:(?:разбор|анализ|аналитик[ау]|сводк[ау]|отч[её]т)\s+(?:по\s+)?(?:этого\s+|этом\s+|этому\s+)?чат[ауе]?|кто\s+тут\s+активн\w*|расскажи\s+про\s+(?:этот\s+)?чат)\s*[?!.]*\s*$/i.test(text));
+      if (isChatAnalysisRequest && typeof ai.generateChatAnalysis === 'function') {
+          startTyping();
+          try {
+              const chatRev = chatMemoryRevision(chatId);
+              const snapshot = storage.getChatAnalysisSnapshot
+                ? storage.getChatAnalysisSnapshot(chatId)
+                : { chatName: chatTitle, chatProfile: storage.getChatProfile(chatId), trackedUsersCount: 0, topicsObserved: 0, coreMembers: [], recentMembers: [] };
+              const recentHistory = (chatHistory[historyKey] || []).slice(-25);
+              const report = await ai.generateChatAnalysis(snapshot, recentHistory);
+              if (isSilenced() || chatMemoryRevision(chatId) !== chatRev) return;
+              const content = typeof report === 'string' ? { markdown: normalizeMd(report) } : report;
+              return await sendRich(bot, chatId, content, replyOpts(msg, threadId));
+          } finally { stopTyping(); }
+      }
+  }
+
+  if (!directChat && hasTriggerWord) {
       const aboutMatch = cleanText.match(/(?:расскажи про|кто так(?:ой|ая)|мнение о|поясни за)\s+(.+)/);
       if (aboutMatch) {
         const targetName = aboutMatch[1].replace(/\?+$/, '').trim();
@@ -1131,7 +1617,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
     aiResponse = await ai.getResponse(
         chatHistory[historyKey],
-        { sender: senderName, text: text, replyText: replyText, sourceContext: followupToken?.sourceContext },
+        { sender: (sceneEnabled && storage.getNickname?.(chatId, userId)?.name) || senderName,
+          text: text, replyText: replyText, sourceContext: followupToken?.sourceContext },
         imageBuffer,
         mimeType,
         instruction,

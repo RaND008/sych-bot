@@ -17,7 +17,7 @@ function indexHarness({ provider = 'off', ownerPresent = true, privateEnabled = 
     async _request() { return true; },
   };
   const config = { adminId: 1, botId: 99, telegramToken: '99:synthetic', triggerRegex: /сыч/i,
-    voiceTranscriptionProvider: provider };
+    voiceTranscriptionProvider: provider, groupAccessCacheTtlMs: 0, groupAbsenceRecheckDelayMs: 1 };
   const dependencies = {
     'node-telegram-bot-api': { TelegramBot: function () { return bot; } },
     './config': config,

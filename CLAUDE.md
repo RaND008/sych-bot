@@ -41,6 +41,36 @@ Auto-deployment triggers on push to `main` via GitHub Actions (`.github/workflow
 
 ## Architecture
 
+### Group events
+
+The 15-minute scheduler in src/services/group-events.js chooses local events based on recent group activity, saved legends, kitchen energy and calendar dates. Commands are handled after group access checks. The event reservation is committed atomically before Telegram delivery. Activity counters, badges and gift claims live in userStats and follow existing forget and backup handling. Events default to enabled with 09:00–24:00 UTC+5 hours, a four-hour interval and two daily slots per group.
+
+### Feeding
+
+Group-only feeding commands run before the observer. The kitchen is shared by topics, with a rotating daily recipe at UTC+5. Hunger is calculated on demand. A successful turn persists the group kitchen and all contributors' rewards in one atomic DB write. Each participant's cook data lives in userStats and follows existing profile deletion and backup cleanup.
+
+### Absurd Startup
+
+The group game shares the confirmed reply cache with collaborative scenes. Any participant can add objects by replying to the latest collection message. Once three distinct objects are collected, the writer pitches one fictional product and answers objections from replies using the original pitch and the last five exchanges.
+
+### Group social commands
+
+The public group commands «Сыч, оспорь» and «Сыч, рассуди нас» pass the replied claim or a bounded set of connected replies in the current topic to the ordinary answer and research pipeline. A user can request a nickname for themselves or assign one immediately to the author of a non-forwarded message by replying «Сыч, дай прозвище». Nicknames are stored per group with the source message ID and generation date. Lookup can refresh an established nickname after seven days using a newer message. Forget-user removes nicknames from live storage and snapshots.
+
+### Collaborative scenes
+
+Public group messages beginning with «Сыч, продолжи сцену» can supply a premise, assigned role, or a replied-to photo or line. Plain replies to confirmed scene turns continue the fiction for any participant in the same topic. The five-minute follow-up cache stores the opening and the last five turns, with participant dependencies for forget/reset. Scene generation uses the main model with a bounded native fallback and uses only scene context and the attached Telegram photo. The scene route bypasses research, reminders, and the profile observer.
+
+### Chat analysis
+
+`/analysis@bot_username` combines the group's persisted activity counters and profile evidence with recent messages from process memory. The primary text API, native Gemini and an optional compact retry share a 45-second deadline. If generation fails, an HTML summary lists stored activity counts and the saved topic. Logs use `[CHAT ANALYSIS]` with fixed reason codes and optional HTTP status.
+
+### Participant memory and passports
+
+The public group commands are routed ahead of the observer. Notes are authored and revised by their owners. Each revision has its own message ID and date. Superseded notes remain in the chronology and are omitted from current passports and model context. The observer records the actual clamped score change from public group events and attaches public provenance only to validated quotes. A participant can request their own chronology in the group. Other participants can request a passport with activity, nickname, current relationship and the owner's active notes. The renderer uses HTML and optional Telegram source links. Entry deletion removes the matching records from the active profile and backup snapshots and keeps the message ID to reject late evidence writes. Full profile deletion removes the entire journal.
+
+Legends and expert endorsements keep the quoted message ID and are deduplicated per author, source and kind. The quoted author owns the entry, and forgetting the entry prevents the same nomination from being re-added. Expert search uses saved skills and endorsed public replies inside the current group. Opinion archaeology prefers stored revisions and can ask the model to propose pairs of existing message IDs using the requester's public evidence. The response displays the stored source excerpts. Reputation, evolution, style and RPG reports are computed locally. Creative dossier genres use bounded generation and only the requester's memory from that group.
+
 ### Core Components
 
 ```

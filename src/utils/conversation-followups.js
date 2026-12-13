@@ -1,5 +1,34 @@
 const FIVE_MINUTES = 5 * 60 * 1000;
 const { buildSourceContext, sourceUserIds, isSourceRecheck, MAX_SOURCE_CHARS } = require('./source-context');
+const SCENE_REQUEST = /^\s*сыч[\s,]+продолжи\s+сцену(?=$|[\s,.!:?—–-])\s*[,.!:?—–-]*\s*/i;
+const STARTUP_REQUEST = /^\s*сыч[\s,]+абсурдный\s+стартап(?=$|[\s,.!:?—–-])\s*[,.!:?—–-]*\s*/i;
+const UNIVERSE_REQUEST = /^\s*сыч[\s,]+а\s+если\s+бы\s+мы(?=$|[\s,.!?:…—–-])\s*[,.!?:…—–-]*\s*/i;
+const DIRECT_ADDRESS = /^\s*(?:сыч|sych)(?![а-яёa-z])/i;
+
+function sceneInput(text, parent) {
+  return gameInput(text, SCENE_REQUEST, parent && !parent.scene.kind);
+}
+
+function universeInput(text, parent) {
+  const starts = UNIVERSE_REQUEST.test(text);
+  const cue = gameInput(text, UNIVERSE_REQUEST, parent?.scene.kind === 'universe');
+  return cue === null ? null : { starts, cue };
+}
+
+function startupInput(text, parent) {
+  const starts = STARTUP_REQUEST.test(text);
+  const cue = gameInput(text, STARTUP_REQUEST, parent?.scene.kind === 'startup');
+  return cue === null ? null : { starts, cue };
+}
+
+function gameInput(text, request, continues) {
+  const command = text.match(request);
+  if (command) return text.slice(command[0].length).trim().slice(0, 2000);
+  if (continues && !text.trimStart().startsWith('/') && !DIRECT_ADDRESS.test(text)) {
+    return text.trim().slice(0, 2000);
+  }
+  return null;
+}
 
 function integerId(value, positive = true) {
   if (typeof value !== 'number' && typeof value !== 'string') return null;
@@ -42,7 +71,7 @@ class ConversationFollowups {
     }
   }
 
-  begin(msg, threadId, { botId, inherited } = {}) {
+  begin(msg, threadId, { botId, inherited, sceneParent } = {}) {
     this.prune();
     const identity = scope(msg, threadId);
     const sourceId = integerId(msg?.message_id);
@@ -64,6 +93,7 @@ class ConversationFollowups {
       botId: integerId(botId), inheritedContext: inherited?.sourceContext,
       sourceContext,
       sourceUserIds: [...new Set([...(inherited?.sourceUserIds || []),
+        ...(sceneParent?.sourceUserIds || []),
         ...(contributesSource ? [identity.userId, ...sourceUserIds(msg, botId)] : [])])],
       expires: this.now() + this.ttlMs, cancelled: false };
     this.pending.add(token);
@@ -81,13 +111,25 @@ class ConversationFollowups {
     return true;
   }
 
+  startScene(token) {
+    if (!token || token.cancelled || !this.pending.has(token)) return false;
+    const entryKey = key(token, token.sourceId);
+    if (this.entries.get(entryKey)?.scene) return false;
+    for (const other of this.pending) {
+      if (other.sceneInProgress && key(other, other.sourceId) === entryKey) return false;
+    }
+    token.sceneInProgress = true;
+    return true;
+  }
+
   get(msg, threadId) {
     this.prune();
     const identity = scope(msg, threadId);
     const sourceId = integerId(msg?.reply_to_message?.message_id);
     if (!identity || !sourceId || msg.ephemeral_message_id !== undefined || msg.reply_to_message?.ephemeral_message_id !== undefined
         || integerId(msg.reply_to_message?.from?.id) !== identity.userId) return null;
-    return this.entries.get(key(identity, sourceId)) || null;
+    const entry = this.entries.get(key(identity, sourceId));
+    return entry?.scene ? null : entry || null;
   }
 
   // This lookup does not trigger a response. It only restores the public source
@@ -113,7 +155,7 @@ class ConversationFollowups {
     if (!identity || !isSourceRecheck(msg)) return null;
     for (const entry of [...this.entries.values()].reverse()) {
       if (entry.chatId === identity.chatId && entry.topic === identity.topic && entry.businessId === identity.businessId
-        && entry.botId && entry.sourceContext?.urls?.length) return entry;
+        && entry.botId && !entry.scene && entry.sourceContext?.urls?.length) return entry;
     }
     return null;
   }
@@ -149,4 +191,4 @@ class ConversationFollowups {
   }
 }
 
-module.exports = { ConversationFollowups };
+module.exports = { ConversationFollowups, sceneInput, startupInput, universeInput };
