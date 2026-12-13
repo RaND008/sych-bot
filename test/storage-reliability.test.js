@@ -257,7 +257,9 @@ test('feeding persists group recipes, limits portions and rewards each contribut
   storage.trackUser(-102, { id: 41 });
   const feed = (user, id, minutes = 0) => storage.playFeeding(-101, user, id, { action: 'feed' }, start + minutes * 60000);
   const stats = () => storage.getChat(-101).userStats;
-  assert.match(feed(41, 1).html, /60\/100/);
+  const firstMeal = feed(41, 1);
+  assert.match(firstMeal.html, /60\/100/);
+  assert.match(firstMeal.sources[0].text, /Сытость — 60/);
   assert.equal(feed(41, 1).duplicate, true);
   assert.match(feed(41, 2, 1).html, /29 мин/);
   feed(41, 3, 30);
@@ -283,6 +285,45 @@ test('feeding persists group recipes, limits portions and rewards each contribut
     assert.equal(db.chats['-101'].userStats[41], undefined);
   }
   assert.equal(storage.getChat(-101).kitchen.completed, false);
+});
+
+test('events keep local poll choices, survive unavailable AI and recheck restrictions after drafting', async () => {
+  const { createGroupEvents } = require('../src/services/group-events');
+  const storage = new StorageService({ dataDir: makeTempDir('sych-insight-events-') });
+  let now = Date.UTC(2026, 11, 14, 8);
+  const sent = [];
+  const bot = {
+    requireGroupAccess: async () => {},
+    sendPoll: async (...args) => sent.push(args),
+    sendMessage: async (...args) => sent.push(args),
+  };
+  let mode = 'suspend';
+  const calls = [];
+  const ai = { generateMemoryInsight: async (action, data) => {
+    calls.push({ action, data });
+    if (mode === 'suspend') storage.toggleMute(-101, 7);
+    if (mode === 'offline') throw Error('unavailable');
+    return 'Енот уже просит кабинет. Как поступим?';
+  } };
+  const events = createGroupEvents(bot, storage, 1, { clock: () => now, random: () => 0, ai });
+  const activity = () => storage.trackUser(-101, { id: 2, username: 'hidden' }, { now, activityId: now, threadId: 7 });
+  activity();
+  await events.tick();
+  assert.equal(sent.length, 0);
+  storage.toggleMute(-101, 7);
+  mode = 'draft';
+  await events.tick();
+  assert.match(sent[0][1], /просит кабинет/);
+  assert.equal(calls[1].action, 'question');
+  assert.deepEqual(sent[0][2].map(item => item.text), calls[1].data.choices);
+  assert.doesNotMatch(JSON.stringify(calls), /hidden/);
+  now += 4 * 3600000;
+  mode = 'offline';
+  activity();
+  await events.tick();
+  assert.match(sent[1][1], /перьев/);
+  assert.equal(storage.getChat(-101).events.gift.left, 3);
+  storage.saveDebounced.flush();
 });
 
 test('group events respect quiet hours, muted topics, daily limits and reservations across restarts', async () => {

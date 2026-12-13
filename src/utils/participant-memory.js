@@ -113,7 +113,7 @@ function matchesTopic(text, topic) {
 function publicEvidence(profile) {
   const seen = new Set();
   return (Array.isArray(profile.factEvidence) ? profile.factEvidence : []).filter(entry => {
-    if (!entry?.publicGroup || !validId(Number(entry.messageId)) || typeof entry.quote !== 'string'
+    if (entry?.publicGroup !== true || !validId(Number(entry.messageId)) || typeof entry.quote !== 'string'
         || !entry.quote.trim() || seen.has(Number(entry.messageId))) return false;
     seen.add(Number(entry.messageId));
     return true;
@@ -127,7 +127,14 @@ function linkedMemory(entry, chat, escapeHtml) {
   return `${escapeHtml(entry.text.slice(0, 320))}${metadata ? ` (${metadata}${recordId})` : ''}`;
 }
 
-function formatMemory(snapshot, chat, { page, own, escapeHtml }) {
+// Cycle through real sources without shuffling the chronological report or changing storage.
+function sampleMemory(entries, turn, limit) {
+  if (!entries.length) return [];
+  const start = turn % entries.length;
+  return entries.slice(start).concat(entries.slice(0, start)).slice(0, limit);
+}
+
+function formatMemory(snapshot, chat, { page, own, escapeHtml, turn = 0, recent = [] }) {
   const history = Boolean(page);
   const { name, nickname, stats, profile, relationship, relationshipLabel } = snapshot;
   const notes = participantNotes(profile);
@@ -161,7 +168,7 @@ function formatMemory(snapshot, chat, { page, own, escapeHtml }) {
     lines.push('<ul>' + rows.map(entry => {
       return `<li><b>${entry.label}</b> — ${linkedMemory(entry, chat, escapeHtml)}</li>`;
     }).join('') + '</ul>');
-  } else {
+  } else if (history || (!evidence.length && !recent.length)) {
     lines.push(history && pages ? '<p>Такой страницы нет.</p>' : '<p>Здесь пока нет записей.</p>');
   }
   if (history && pages > 1) {
@@ -169,15 +176,21 @@ function formatMemory(snapshot, chat, { page, own, escapeHtml }) {
     const position = page <= pages ? `Страница ${page} из ${pages}` : `Всего страниц — ${pages}`;
     lines.push(`<p>${position}. ${navigation}</p>`);
   }
-  if (!history && own && evidence.length) {
-    const quote = evidence.reduce((latest, entry) => Number(entry.messageId) > Number(latest.messageId) ? entry : latest);
+  if (history) return { html: lines.join(''), sources: rows };
+  const quotes = own ? sampleMemory(publicEvidence(profile).sort((a, b) => b.messageId - a.messageId), turn, 5) : [];
+  if (quotes.length) {
+    const quote = quotes[0];
     lines.push(`<p><b>Запомнившаяся реплика</b> — «${escapeHtml(quote.text.slice(0, 220))}» ${sourceLabel(chat, quote.messageId)}</p>`);
   }
-  return lines.join('');
+  return {
+    html: lines.join(''),
+    sources: [...quotes, ...sampleMemory(rows, turn, 4), ...(own ? recent : [])],
+    details: { own, tone: relationshipLabel },
+  };
 }
 
 module.exports = {
   MAX_NOTES, MAX_CHANGES, MAX_NOTE_LENGTH, validNote, participantNotes, appendMemory,
   memoryEntryForgotten, removeMemoryEntry, parseMemoryCommand, formatMemory,
-  matchesTopic, memoryWords, publicEvidence, linkedMemory, dateLabel,
+  matchesTopic, memoryWords, publicEvidence, linkedMemory, dateLabel, sampleMemory,
 };

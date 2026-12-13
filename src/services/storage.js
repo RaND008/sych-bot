@@ -643,7 +643,7 @@ class StorageService {
       return { html: '<p>Не удалось сохранить порцию. Попробуй ещё раз.</p>' };
     }
     Object.assign(chat, updated);
-    return { html: result.html };
+    return { html: result.html, sources: result.sources };
   }
 
   getRandomUser(chatId) {

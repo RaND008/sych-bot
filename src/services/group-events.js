@@ -103,7 +103,23 @@ function selectEvent(chatId, chat, storage, now, random) {
   return pool[Math.floor(random() * pool.length)];
 }
 
-function createGroupEvents(bot, storage, adminId, { clock = Date.now, random = Math.random } = {}) {
+async function eventText(event, ai, turn) {
+  if (!ai?.generateMemoryInsight) return event.text;
+  const question = Boolean(event.choices) || event.category === 'разговоры';
+  // Keep the published legend, but never send a member's name, profile or other chat history.
+  const subject = event.author && !event.legend ? event.category : event.text;
+  try {
+    const line = await ai.generateMemoryInsight(question ? 'question' : 'event',
+      { category: event.category, subject, choices: event.choices }, turn);
+    if (!line) return event.text;
+    if (question) return line.endsWith('?') && line.length <= 180 ? line : event.text;
+    return event.text + '\n' + line;
+  } catch {
+    return event.text;
+  }
+}
+
+function createGroupEvents(bot, storage, adminId, { clock = Date.now, random = Math.random, ai } = {}) {
   let running = false;
   async function tick() {
     if (running) return;
@@ -117,11 +133,14 @@ function createGroupEvents(bot, storage, adminId, { clock = Date.now, random = M
           const event = selectEvent(chatId, chat, storage, clock(), random);
           if (!event) continue;
           await bot.requireGroupAccess(chatId);
+          const current = () => chat.events === previous && !storage.isTopicMuted(chatId, event.topic)
+            && !storage.isChatMuted(chatId) && (!event.author || (chat.userStats[event.author] && !storage.isBanned(event.author, chatId)))
+            && (!event.legend || storage.profiles?.[chatId]?.[event.author]?.participantNotes?.includes(event.legend));
+          if (!current()) continue;
+          const text = await eventText(event, ai, previous?.rotation?.[event.category] || 0);
           const now = clock();
           const day = dayOf(now);
-          if (chat.events !== previous || !daylight(now) || storage.isTopicMuted(chatId, event.topic)
-            || storage.isChatMuted(chatId) || (event.author && (!chat.userStats[event.author] || storage.isBanned(event.author, chatId)))) continue;
-          if (event.legend && !storage.profiles?.[chatId]?.[event.author]?.participantNotes?.includes(event.legend)) continue;
+          if (!current() || !daylight(now)) continue;
           const state = previous || {};
           const category = event.category;
           const next = {
@@ -137,8 +156,8 @@ function createGroupEvents(bot, storage, adminId, { clock = Date.now, random = M
             stats: { ...chat.userStats[event.author], voiceBadge: true } } : undefined;
           storage.commitGroupEvent(chatId, next, award);
           const form = event.topic ? { message_thread_id: event.topic } : {};
-          if (event.choices) await bot.sendPoll(chatId, event.text, event.choices.map(text => ({ text })), form);
-          else await bot.sendMessage(chatId, event.text, form);
+          if (event.choices) await bot.sendPoll(chatId, text, event.choices.map(text => ({ text })), form);
+          else await bot.sendMessage(chatId, text, form);
           console.log('[GROUP EVENT] SENT ' + category);
         } catch { console.warn('[GROUP EVENT] SKIPPED_OR_UNCONFIRMED'); }
       }

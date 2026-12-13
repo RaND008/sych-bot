@@ -82,18 +82,26 @@ function feedingTurn(chat, command, { chatId, userId, messageId, now }) {
       + (reserve ? ` · запас ${reserve}/50` : '') + '</p>';
   };
   const personal = () => `<p>🪶 ${cookTitle(cook.feathers)} · перьев ${cook.feathers} · порций осталось ${DAILY_LIMIT - cook.meals}</p>`;
+  const kitchenSources = food => [{
+    kind: food ? 'Угощение' : 'Гнездо',
+    text: [food && FOODS[food][0], 'Блюдо дня — ' + dish, kitchen.completed ? 'Готово' : 'Готовим',
+      'Сытость — ' + Math.min(100, Math.ceil(kitchen.energy)), 'Открыто рецептов — ' + Object.keys(kitchen.dishes).length]
+      .filter(Boolean).join('. '),
+  }];
   if (command.action === 'book') {
     const pages = RECIPES.map(([name, products, tale], i) => kitchen.dishes[i]
       ? `<li><b>${name}</b> ×${kitchen.dishes[i]}<br/>${products.map(key => FOODS[key][0]).join(' · ')}<br/>${tale}</li>`
       : `<li>🔒 ${name}</li>`);
     const count = Object.keys(kitchen.dishes).length;
     const trophy = count === RECIPES.length ? '<p>🏆 Золотая поварёшка · собраны все рецепты!</p>' : '';
-    return { html: `<h3>📖 Рецепты гнезда · ${count}/${RECIPES.length}</h3>${trophy}<ul>${pages.join('')}</ul>` };
+    return { html: `<h3>📖 Рецепты гнезда · ${count}/${RECIPES.length}</h3>${trophy}<ul>${pages.join('')}</ul>`,
+      sources: count ? kitchenSources() : [] };
   }
   if (command.action !== 'feed') {
     const menu = command.action !== 'status' ? '<p>' + Object.values(FOODS).map(([label]) => label).join(' · ') + '</p>' : '';
     const intro = command.action === 'unknown' ? '<p>Такого в меню пока нет. Вот что я ем.</p>' : '';
-    return { html: intro + status() + menu + `<p>${dishLine()}</p><p>❤️ Сегодня люблю ${FOODS[favourite][0]}. Любимое даёт дополнительное перо.</p>`
+    return { sources: command.action === 'unknown' ? [] : kitchenSources(),
+      html: intro + status() + menu + `<p>${dishLine()}</p><p>❤️ Сегодня люблю ${FOODS[favourite][0]}. Любимое даёт дополнительное перо.</p>`
       + personal() + '<p>«Сыч, кормлю сыром» или «Сыч, покормить» для автовыбора. Между порциями 30 минут.</p>' };
   }
   if (messageId <= previous.lastId) return { duplicate: true };
@@ -136,7 +144,7 @@ function feedingTurn(chat, command, { chatId, userId, messageId, now }) {
   if (cookTitle(previous.feathers || 0) !== cookTitle(cook.feathers)) lines.push(`<p>🏅 Новое звание — ${cookTitle(cook.feathers)}!</p>`);
   const html = lines.join('') + status() + (finished ? '' : `<p>${dishLine()}</p>`) + personal();
   const rewards = finished ? contributors.map(([id]) => id).filter(id => id !== String(userId)) : [];
-  return { html, kitchen, cook, rewards };
+  return { html, kitchen, cook, rewards, sources: kitchenSources(food) };
 }
 
 module.exports = { parseFeeding, feedingTurn, cookTitle };

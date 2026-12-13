@@ -102,7 +102,7 @@ function harness({ manualProfileTimer = true } = {}) {
     '../services/storage': storage, '../services/ai': ai,
     '../config': { adminId: 999, botId: 888, contextSize: 30, triggerRegex: /(?<![а-яёa-z])(сыч|sych)(?![а-яёa-z])/i },
     axios: { get: async () => ({ data: state.download }) }, child_process: {},
-    '../utils/rich': { sendRich, escapeHtml: x => String(x), normalizeMd: x => x,
+    '../utils/rich': { sendRich, escapeHtml: x => String(x), htmlToPlain: x => x.replace(/<[^>]+>/g, ''), normalizeMd: x => x,
       quoteFallback: () => null, formatVoiceMessage: x => ({ html: `VOICE CARD: ${x.text}` }) },
     '../utils/privacy': require('../src/utils/privacy'), '../utils/profile-query': require('../src/utils/profile-query'),
     '../utils/help': require('../src/utils/help'), '../utils/commands': require('../src/utils/commands'), '../services/documents': require('../src/services/documents'), '../utils/reminders': require('../src/utils/reminders'),
@@ -160,6 +160,79 @@ test('passport and memory commands route group records without calling the ordin
   assert.equal(state.answers.length, 0);
 });
 
+test('passport rotates real sources and combines only own matching public history with visible notes', async () => {
+  const { storage, ai, state, message } = harness();
+  const calls = [];
+  const profile = {
+    facts: 'Скрытый старый профиль', attitude: 'Скрытое впечатление',
+    participantNotes: [
+      { kind: 'проект', text: 'Проект с совами', messageId: 7 },
+      { kind: 'легенда', text: 'Чужая отметка', messageId: 8, sourceMessageId: 2 },
+      { kind: 'проект', text: 'Скрытая старая версия', messageId: 6, superseded: true },
+    ],
+    factEvidence: [
+      { messageId: 10, publicGroup: true, quote: 'Пробую сыр', userId: '999' },
+      { messageId: 12, publicGroup: true, quote: 'Тестирую творог', userId: '999' },
+      { messageId: 13, publicGroup: 'false', quote: 'Скрытая реплика' },
+    ],
+  };
+  storage.getParticipantPassport = () => ({ name: '@tester', stats: { messages: 88 }, relationship: 62, profile });
+  storage.findProfileByQuery = () => ({ userId: '999', username: '@tester' });
+  ai.generateMemoryInsight = async (action, data, turn) => {
+    calls.push({ action, data, turn });
+    return 'Наблюдение ' + turn;
+  };
+  await message({ text: 'Обсуждаю сыры' });
+  await message({ text: 'Скрыто в другой теме', message_thread_id: 185 });
+  await message({ text: 'Скрыто в пересылке', forward_origin: {} });
+  await message({ text: 'Скрыто в другой группе', chat: { id: -200, type: 'group' } });
+  await message({ text: 'Скрыто от другого автора', from: { id: 45 } });
+  const deleted = await message({ text: 'Скрыто после удаления' });
+  profile.forgottenMemoryIds = [deleted.message_id];
+  for (const [turn, quote] of ['Тестирую творог', 'Пробую сыр'].entries()) {
+    await message({ text: 'Сыч, мой паспорт' });
+    const html = state.sent.at(-1).content.html;
+    assert.match(html, /62\/100.*Замечено сообщений — 88/);
+    assert.ok(html.includes('Наблюдение ' + turn) && html.includes('«' + quote + '»'));
+    assert.equal(calls[turn].action, 'passport');
+    assert.equal(calls[turn].data.sources[0].text, quote);
+    assert.match(JSON.stringify(calls[turn]), /Обсуждаю сыры/);
+    assert.doesNotMatch(JSON.stringify(calls[turn]), /Скрыт|messageId|userId|@tester/);
+  }
+  await message({ from: { id: 45 }, text: 'Сыч, паспорт @tester' });
+  assert.equal(calls[2].data.details.own, false);
+  assert.deepEqual(calls[2].data.sources.map(entry => entry.text), ['Проект с совами']);
+  await message({ text: 'Сыч, моя память' });
+  assert.equal(calls[3].action, 'history');
+  assert.doesNotMatch(JSON.stringify(calls[3]), /Обсуждаю сыры|Скрытая реплика/);
+  await message({ text: 'Сыч, моя память 8' });
+  assert.equal(calls.length, 4);
+});
+
+test('passport stays local on empty memory or AI failure and cancels stale drafts', async () => {
+  const { storage, ai, state, message } = harness();
+  const profile = {};
+  storage.getParticipantPassport = () => ({ name: 'Тест', relationship: 52, profile });
+  let calls = 0;
+  ai.generateMemoryInsight = async () => { calls++; throw Error('offline'); };
+  const request = () => message({ text: 'Сыч, мой паспорт' });
+  await request();
+  assert.equal(calls, 0);
+  profile.participantNotes = [{ kind: 'интерес', messageId: 33, text: 'Гравюры' }];
+  await request();
+  assert.equal(calls, 1);
+  assert.match(state.sent.at(-1).content.html, /52\/100.*Гравюры/);
+  assert.doesNotMatch(state.sent.at(-1).content.html, /Заметка Сыча/);
+  const gate = deferred();
+  ai.generateMemoryInsight = () => gate.promise;
+  const pending = request();
+  await new Promise(setImmediate);
+  profile.forgottenMemoryIds = [33];
+  gate.resolve('Нельзя доставлять');
+  await pending;
+  assert.equal(state.sent.length, 2);
+});
+
 test('memory reports handle legends, opinion changes, reputation, evolution, genres, style, experts and RPG', async () => {
   const { storage, state, message, ai } = harness();
   const profile = {
@@ -178,6 +251,11 @@ test('memory reports handle legends, opinion changes, reputation, evolution, gen
   };
   storage.getParticipantPassport = () => ({ name: '@tester', nickname: 'Совёнок', stats: { messages: 200 }, profile, relationship: 67 });
   storage.getProfile = () => profile;
+  const insights = new Map();
+  ai.generateMemoryInsight = async (action, data) => {
+    insights.set(action, data);
+    return 'Заметил кое-что.';
+  };
   const { findExperts } = require('../src/utils/participant-reports');
   storage.findChatExperts = (chat, topic, eligible) => findExperts({ 999: profile }, { 999: '@tester' }, topic, eligible);
   storage.rememberParticipantNote = (chat, userId, entry) => {
@@ -206,7 +284,15 @@ test('memory reports handle legends, opinion changes, reputation, evolution, gen
   ]) {
     await message({ text: `Сыч, ${command}` });
     assert.match(state.sent.at(-1).content.html, expected, command);
+    if (command !== 'прожарь меня') assert.match(state.sent.at(-1).content.html, /Заметил кое-что/);
   }
+  assert.equal(insights.size, 7);
+  assert.doesNotMatch(JSON.stringify([...insights]), /Личные данные другого чата/);
+  assert.equal(insights.get('reputation').sources[0].delta, 3);
+  assert.equal(insights.get('rpg').details.characterClass, 'Наставник');
+  assert.equal(insights.get('experts').sources.length, 1);
+  assert.equal(insights.get('opinions').sources.length, 2);
+  assert.ok(insights.get('style').sources.every(item => item.kind === 'Реплика'));
   assert.equal(state.answers.length, 0);
 });
 

@@ -1292,6 +1292,22 @@ async generateProfileDescription(profileData, targetName) {
     });
 }
 
+async generateMemoryInsight(action, material, turn = 0) {
+    const short = ['event', 'question', 'kitchen'].includes(action);
+    const answer = await runPrivateWork(() => this.generateShortCreativeText(
+      prompts.memoryInsight(action, turn), material, null, {
+        temperature: 0.85, maxTokens: 1200, maxChars: short ? 180 : 480,
+        timeoutMs: short ? 7000 : 15000, diagnostic: 'MEMORY INSIGHT',
+      }));
+    if (!answer || /^нет[.!]?$/iu.test(answer)
+        || /https?:|www\.|t\.me\/|@|<[^>]+>|```|^\s*(?:\{|\[)/iu.test(answer)) {
+      console.warn(`[MEMORY INSIGHT] ${action} ${answer ? 'SKIPPED' : 'LOCAL_FALLBACK'}`);
+      return '';
+    }
+    console.log(`[MEMORY INSIGHT] ${action} GENERATED`);
+    return answer.replace(/\s+/gu, ' ').trim();
+}
+
 async generateDossierGenre(genre, material) {
     const system = `Ты Сыч. Напиши дружеский короткий текст в заданном жанре. Пометь вымысел ролевыми или шуточными деталями.
 Опирайся на переданные записи и реплики. Не выдумывай реальные события, имя, профессию или биографию.

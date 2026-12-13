@@ -7,11 +7,12 @@ const axios = require('axios');
 const { createEphemeralHandler, isEphemeralMessage } = require('./ephemeral');
 const { createPublication } = require('../services/publication');
 const { exec } = require('child_process');
-const { sendRich, escapeHtml, normalizeMd, formatVoiceMessage, quoteFallback } = require('../utils/rich');
+const { sendRich, escapeHtml, htmlToPlain, normalizeMd, formatVoiceMessage, quoteFallback } = require('../utils/rich');
 const { isForgetMeRequest } = require('../utils/privacy');
 const {
   shouldHandleProfileQuery, parseMemoryCommand, formatMemory, MAX_NOTE_LENGTH, participantNotes, publicEvidence,
   renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, renderExperts,
+  recentPassportSources, insightMaterial, sampleMemory,
 } = require('../utils/profile-query');
 const { resolveAddressedCommand } = require('../utils/commands');
 const { PendingReminders, reminderConfirmation } = require('../utils/reminders');
@@ -30,6 +31,16 @@ const {
 } = require('../services/documents');
 const chatHistory = {};
 const nicknameRequests = new Map();
+// Rotation state contains only counters, never excerpts or generated impressions.
+const reportTurns = new Map();
+function nextReportTurn(chatId, userId, action) {
+  const key = `${chatId}:${userId}:${action}`;
+  const turn = reportTurns.get(key) || 0;
+  reportTurns.delete(key);
+  reportTurns.set(key, turn + 1);
+  if (reportTurns.size > 1024) reportTurns.delete(reportTurns.keys().next().value);
+  return turn;
+}
 const NICKNAME_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const SOCIAL_COMMAND = /^\s*сыч[\s,]+(оспорь|рассуди\s+нас|(?:дай|придумай)(?:\s+(?:мне|ему|ей))?\s+прозвище|мо[её]\s+прозвище|смени\s+мо[её]\s+прозвище|убери\s+мо[её]\s+прозвище)[.?!\s]*$/i;
 const analysisBuffers = {};
@@ -186,6 +197,7 @@ function forgetUserFromRuntime(userId) {
   conversationFollowups.forgetUser(userId);
   autoTldrJobs.forgetUser(userId);
   const targetId = String(userId);
+  for (const key of reportTurns.keys()) if (key.split(':')[1] === targetId) reportTurns.delete(key);
 
   for (const chatId of Object.keys(chatHistory)) {
     chatHistory[chatId] = chatHistory[chatId].filter(entry =>
@@ -694,13 +706,30 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   }
 
   const feeding = sceneEnabled && parseFeeding(text);
+  const withInsight = async (action, report, turn, canSend) => {
+    if (!canSend()) return;
+    let html = report.html;
+    if (report.sources?.length && ai.generateMemoryInsight) {
+      startTyping();
+      try {
+        const comment = await ai.generateMemoryInsight(action, insightMaterial(report), turn);
+        if (comment) {
+          const block = `<p><b>🪶 Заметка Сыча</b><br/>${escapeHtml(comment)}</p>`;
+          const end = html.indexOf('</h3>');
+          const enriched = end < 0 ? html + block : html.slice(0, end + 5) + block + html.slice(end + 5);
+          if (htmlToPlain(enriched).length <= 4096) html = enriched;
+        }
+      } catch { console.warn('[MEMORY INSIGHT] LOCAL_FALLBACK'); }
+    }
+    if (!canSend()) return;
+    return sendRich(bot, chatId, { html }, { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend: canSend });
+  };
   if (feeding) {
     const current = () => !isStaleProfileReply() && !isSilenced() && !storage.isChatMuted?.(chatId);
     if (!current() || msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) return;
     const result = storage.playFeeding(chatId, userId, msg.message_id, feeding);
     if (result.duplicate) return;
-    return await sendRich(bot, chatId, { html: result.html },
-      { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend: current });
+    return await withInsight('kitchen', result, nextReportTurn(chatId, userId, 'kitchen'), current);
   }
 
   const memoryCommand = sceneEnabled ? parseMemoryCommand?.(text) : null;
@@ -752,7 +781,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       const canSend = () => current() && results.every(result => eligible(result.userId)
         && memoryRevision(result.userId) === revisions.get(result.userId)
         && storage.getProfile(chatId, result.userId).forgottenMemoryIds === result.forgotten);
-      return say(renderExperts(results, memoryCommand.topic, msg.chat, escapeHtml), canSend);
+      return await withInsight(action, renderExperts(results, memoryCommand.topic, msg.chat, escapeHtml),
+        nextReportTurn(chatId, userId, action), canSend);
     }
 
     const replied = msg.reply_to_message;
@@ -774,7 +804,11 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     if (!stillCurrent()) return;
     const passport = storage.getParticipantPassport(chatId, target.userId, target.username);
     const forgotten = passport.profile.forgottenMemoryIds;
-    const canSend = () => stillCurrent() && passport.profile.forgottenMemoryIds === forgotten;
+    const notesAtStart = passport.profile.participantNotes;
+    const canSend = () => stillCurrent() && passport.profile.forgottenMemoryIds === forgotten
+      && passport.profile.participantNotes === notesAtStart;
+    const own = String(target.userId) === String(userId);
+    const turn = nextReportTurn(chatId, target.userId, own ? action : 'public-' + action);
     if (action === 'opinions') {
       const candidates = opinionCandidates(passport.profile, memoryCommand.topic);
       let pairs = opinionPairs(candidates);
@@ -782,13 +816,12 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         startTyping();
         pairs = opinionPairs(candidates, await ai.findOpinionChanges(candidates));
       }
-      if (canSend()) return say(renderOpinions(candidates, pairs, msg.chat, escapeHtml), canSend);
-      return;
+      return await withInsight(action, renderOpinions(candidates, pairs, msg.chat, escapeHtml), turn, canSend);
     }
     if (action === 'genre') {
-      const notes = participantNotes(passport.profile).filter(entry => !entry.superseded).slice(-8)
+      const notes = sampleMemory(participantNotes(passport.profile).filter(entry => !entry.superseded).reverse(), turn, 8)
         .map(({ kind, text }) => ({ kind, text }));
-      const quotes = publicEvidence(passport.profile).slice(-8).map(entry => entry.text);
+      const quotes = sampleMemory(publicEvidence(passport.profile).reverse(), turn, 8).map(entry => entry.text);
       if (!notes.length && !quotes.length) return say('<p>Для такого досье пока мало записей и сохранённых реплик.</p>', canSend);
       startTyping();
       const answer = await ai.generateDossierGenre(memoryCommand.genre, { notes, quotes, nickname: passport.nickname });
@@ -797,12 +830,13 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       return say(answer ? `<h3>🦉 ${heading}</h3><p>${escapeHtml(answer).replace(/\r?\n/g, '<br/>')}</p>`
         : '<p>Сейчас не получилось написать досье. Попробуй чуть позже.</p>', canSend);
     }
-    const report = renderParticipantReport(action, passport, msg.chat, escapeHtml);
-    if (report) return say(report, canSend);
-    const html = formatMemory(passport, msg.chat, {
-      page: memoryCommand.page, own: String(target.userId) === String(userId), escapeHtml,
-    });
-    return say(html, canSend);
+    const report = renderParticipantReport(action, passport, msg.chat, escapeHtml, turn)
+      || formatMemory(passport, msg.chat, {
+        page: memoryCommand.page, own, escapeHtml, turn,
+        recent: own && action === 'passport'
+          ? recentPassportSources(chatHistory[historyKey] || [], passport.profile, userId, profileScope, turn) : [],
+      });
+    return await withInsight(action, report, turn, canSend);
   }
 
   const socialCommand = sceneEnabled ? text.match(SOCIAL_COMMAND)?.[1].toLowerCase()
@@ -1194,6 +1228,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     return sendRich(bot, chatId, { markdown: nowMuted ? "🦉 Окей молчу" : "🦉 Я тут" }, baseOpts(msg, threadId));
   }
   if (command === '/reset') {
+    for (const key of reportTurns.keys()) if (key.startsWith(chatId + ':')) reportTurns.delete(key);
     chatMemoryRevisions.set(String(chatId), chatMemoryRevision(chatId) + 1);
     chatHistory[historyKey] = [];
     analysisBuffers[chatId] = [];
@@ -1229,6 +1264,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   const currentMsgEntry = addToHistory(historyKey, senderName, text, userId);
   if (sceneEnabled && !command) Object.assign(currentMsgEntry, {
     messageId: msg.message_id, replyToId: msg.reply_to_message?.message_id, socialScope: profileScope,
+    passportEligible: Boolean(!isDirectlyCalled && msg.text && !msg.voice && !msg.audio && !msg.photo),
     forwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name),
   });
 

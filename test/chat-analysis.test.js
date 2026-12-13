@@ -110,6 +110,31 @@ function loadStorageClass() {
   return box.exports.StorageService;
 }
 
+test('memory insights vary the focus, isolate source data and handle unavailable or invalid drafts', async () => {
+  const { ai, logs } = loadAiHarness({ timeoutCapMs: 20 });
+  const material = { sources: [{ text: 'Тестовая цитата из памяти' }] };
+  const prompts = [];
+  let draft = 'Какой занятный оборот!';
+  ai.openai = { chat: { completions: { create: async (request, options) => {
+    prompts.push(request.messages);
+    assert.ok(require('../src/utils/private-context').isPrivateWork());
+    assert.ok(options.timeout <= 15000);
+    return { choices: [{ finish_reason: 'stop', message: { content: draft } }] };
+  } } } };
+  for (const turn of [0, 1]) assert.equal(await ai.generateMemoryInsight('passport', material, turn), draft);
+  assert.notEqual(prompts[0][0].content, prompts[1][0].content);
+  assert.doesNotMatch(prompts[0][0].content, /Тестовая цитата/);
+  assert.deepEqual(JSON.parse(prompts[0][1].content[0].text), material);
+  for (draft of ['НЕТ', '<b>HTML</b>', 'https://example.com', '@tester', 'x'.repeat(481)]) {
+    assert.equal(await ai.generateMemoryInsight('passport', material), '');
+  }
+  ai.openai.chat.completions.create = () => new Promise(() => {});
+  assert.equal(await ai.generateMemoryInsight('passport', material), '');
+  assert.doesNotMatch(logs.join(' '), /Тестовая цитата/);
+  ai.openai = null;
+  assert.equal(await ai.generateMemoryInsight('passport', material), '');
+});
+
 test('profiles and chat analysis use calm engineering analyticsSystem while ordinary chat keeps Sych persona', async () => {
   const { ai } = loadAiHarness();
   const requests = [];

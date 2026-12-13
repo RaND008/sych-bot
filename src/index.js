@@ -286,7 +286,7 @@ registerKnownGroupCommands().catch(() => console.error('[COMMANDS] Owner menu re
 
 // === ТИКЕР НАПОМИНАЛОК (Проверка каждую минуту) ===
 const deliverReminders = createReminderDelivery(bot, storage);
-const groupEvents = createGroupEvents(bot, storage, config.adminId);
+const groupEvents = createGroupEvents(bot, storage, config.adminId, { ai });
 setInterval(() => groupEvents.tick().catch(() => console.error('[GROUP EVENT] TICK_FAILED')), 15 * 60000);
 setInterval(() => deliverReminders().catch(error => console.error(`[REMINDER TICK ERROR] ${error.message}`)), 60000);
 

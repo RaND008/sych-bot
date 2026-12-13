@@ -1,4 +1,4 @@
-const { participantNotes, publicEvidence, matchesTopic, memoryWords, linkedMemory, dateLabel } = require('./participant-memory');
+const { participantNotes, publicEvidence, matchesTopic, memoryWords, linkedMemory, dateLabel, sampleMemory } = require('./participant-memory');
 
 const COMMON_WORDS = new Set(('это как что так там тут еще вот уже или про для при без где кто когда чтобы если '
   + 'почему какой потому будет можно надо очень после перед который просто тоже потом всем себя меня тебя '
@@ -20,26 +20,32 @@ function frequentWords(entries, phrases = false) {
   return [...counts].filter(([, count]) => count > 1).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ru')).slice(0, 5);
 }
 
-function renderParticipantReport(action, passport, chat, escapeHtml) {
+function renderParticipantReport(action, passport, chat, escapeHtml, turn = 0) {
   const { profile, name, relationship, stats } = passport;
   const notes = participantNotes(profile).sort((a, b) => b.messageId - a.messageId);
   const evidence = publicEvidence(profile);
-  const render = (title, body) => `<h3>🦉 ${title} — ${escapeHtml(name)}</h3>${body}`;
+  const render = (title, body, sources = [], details) => ({
+    html: `<h3>🦉 ${title} — ${escapeHtml(name)}</h3>${body}`, sources, details,
+  });
   const list = (items, format) => '<ul>' + items.map(item => `<li>${format(item)}</li>`).join('') + '</ul>';
   const linked = entry => linkedMemory(entry, chat, escapeHtml);
   if (action === 'legends') {
     const records = notes.filter(entry => !entry.superseded && ['легенда', 'событие'].includes(entry.kind));
     return render('Легенды чата', records.length ? list(records.slice(0, 8), linked)
-      : '<p>Пока пусто. Ответь на запомнившуюся реплику «Сыч, это в легенды».</p>');
+      : '<p>Пока пусто. Ответь на запомнившуюся реплику «Сыч, это в легенды».</p>', sampleMemory(records.slice(0, 8), turn, 3));
   }
   if (action === 'reputation') {
     const changes = (Array.isArray(profile.relationshipHistory) ? profile.relationshipHistory : [])
       .filter(entry => Number.isInteger(entry?.delta) && Number.isFinite(entry.after))
       .sort((a, b) => b.messageId - a.messageId);
     const header = `<p>Сейчас — ${relationship}/100.</p>`;
+    const sources = changes.slice(0, 10).map(entry => ({
+      kind: 'изменение отношения', date: entry.date, delta: entry.delta, after: entry.after,
+      text: evidence.find(quote => quote.messageId === entry.messageId)?.text,
+    }));
     return render('История отношения', header + (changes.length ? list(changes.slice(0, 10), entry => linked({
       ...entry, text: `${entry.delta > 0 ? '+' : ''}${entry.delta}, стало ${entry.after}/100`,
-    })) : '<p>Сохранённых изменений пока нет.</p>'));
+    })) : '<p>Сохранённых изменений пока нет.</p>'), sources, { relationship });
   }
   if (action === 'style') {
     if (evidence.length < 3) return render('Словесный почерк', '<p>Пока нужно хотя бы три сохранённые реплики.</p>');
@@ -50,7 +56,7 @@ function renderParticipantReport(action, passport, chat, escapeHtml) {
     return render('Словесный почерк', `<p>В подборке из ${evidence.length} фрагментов средняя длина — ${mean} символов. Фрагментов с вопросом — ${questions}.</p>`
       + (words.length ? '<p>Повторяются: ' + words.map(([word, count]) => `${escapeHtml(word)} ×${count}`).join(', ') + '.</p>' : '')
       + (phrases.length ? '<p>Повторяющиеся обороты — ' + phrases.map(([phrase]) => `«${escapeHtml(phrase)}»`).join(', ') + '.</p>' : '')
-      + list(evidence.slice(-2).reverse(), linked));
+      + list(evidence.slice(-2).reverse(), linked), sampleMemory(evidence.slice().reverse(), turn, 8));
   }
   if (action === 'evolution') {
     const months = new Map();
@@ -72,7 +78,8 @@ function renderParticipantReport(action, passport, chat, escapeHtml) {
     const change = newWords.length ? '<p>В поздней подборке чаще встречаются новые для сравнения слова — '
       + newWords.map(escapeHtml).join(', ') + '.</p>' : '';
     return render('Как менялось общение', '<p>Сравнение по сохранившимся репликам и записям за два месяца.</p>'
-      + sections.join('') + change);
+      + sections.join('') + change, [periods[0], periods.at(-1)].flatMap(([, entries]) =>
+        sampleMemory(entries.slice().reverse(), turn, 4)));
   }
   if (action === 'rpg') {
     const active = notes.filter(entry => !entry.superseded);
@@ -89,7 +96,8 @@ function renderParticipantReport(action, passport, chat, escapeHtml) {
     return render('RPG-персонаж', `<p><b>${characterClass}</b> · уровень ${level}/20 · опыт ${xp}</p>`
       + `<p>Способности: ${perks.join(', ')}.</p>`
       + (skill || project ? `<p>Специализация — ${linked(skill || project)}</p>` : '')
-      + '<p>Опыт складывается из замеченных сообщений и двадцати очков за каждую активную легенду или событие.</p>');
+      + '<p>Опыт складывается из замеченных сообщений и двадцати очков за каждую активную легенду или событие.</p>',
+      [...sampleMemory(active, turn, 4), ...sampleMemory(evidence.slice().reverse(), turn, 4)], { characterClass, perks });
   }
   return null;
 }
@@ -125,7 +133,9 @@ function renderOpinions(candidates, pairs, chat, escapeHtml) {
     const saved = candidates.filter(entry => entry.kind === 'мнение').slice(-3);
     if (saved.length) html += '<ul>' + saved.map(entry => `<li>${link(entry)}</li>`).join('') + '</ul>';
   }
-  return html;
+  return { html, sources: pairs.flatMap(([before, after], i) => [
+    { ...before, label: `Пара ${i + 1}, раньше` }, { ...after, label: `Пара ${i + 1}, позже` },
+  ]) };
 }
 
 function findExperts(profiles, users, topic, isEligible) {
@@ -147,10 +157,13 @@ function findExperts(profiles, users, topic, isEligible) {
 
 function renderExperts(results, topic, chat, escapeHtml) {
   const heading = `<h3>🦉 Кто разбирается в теме «${escapeHtml(topic)}»</h3>`;
-  if (!results.length) return heading + '<p>Пока нет сохранённых навыков или отмеченных ответов по этой теме.</p>';
-  return heading + '<ul>' + results.map(({ name, count, entry }) =>
+  if (!results.length) return { html: heading + '<p>Пока нет сохранённых навыков или отмеченных ответов по этой теме.</p>', sources: [] };
+  const html = heading + '<ul>' + results.map(({ name, count, entry }) =>
     `<li><b>${escapeHtml(name)}</b> · ${count ? 'отмеченных ответов — ' + count : 'указал навык сам'}<br/>`
     + linkedMemory(entry, chat, escapeHtml) + '</li>').join('') + '</ul>';
+  return { html, details: { topic }, sources: results.map(({ entry }, index) => ({
+    ...entry, label: `Участник ${index + 1}, ${entry.kind}`,
+  })) };
 }
 
 module.exports = { renderParticipantReport, opinionCandidates, opinionPairs, renderOpinions, findExperts, renderExperts };
