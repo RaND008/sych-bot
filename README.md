@@ -201,10 +201,8 @@ Mute и ban действуют и на автоматические ответы
 
 ### 1. Клонирование
 
-Замените `OWNER` и `REPO` на владельца и имя этого форка из адресной строки GitHub.
-
 ```bash
-git clone --branch sych-1.20 https://github.com/OWNER/REPO.git sych-bot
+git clone --branch sych-1.20 https://github.com/RaND008/sych-bot.git sych-bot
 cd sych-bot
 npm ci
 ```
